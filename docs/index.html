@@ -16,7 +16,7 @@
   header h1 { margin:0; font-size:19px; }
   header .who { font-size:13px; opacity:.9; margin-top:2px; }
   nav { display:flex; gap:4px; margin-top:10px; overflow-x:auto; }
-  nav button { flex:1; background:transparent; color:#fff; border:0; padding:10px 6px; font-size:14px; border-bottom:3px solid transparent; opacity:.8; }
+  nav button { flex:1; background:transparent; color:#fff; border:0; padding:10px 2px; font-size:13.5px; border-bottom:3px solid transparent; opacity:.8; }
   nav button.on { border-color:#fff; opacity:1; font-weight:600; }
   main { max-width:640px; margin:0 auto; padding:14px; }
   .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; box-shadow:0 1px 3px rgba(0,0,0,.06); }
@@ -63,6 +63,10 @@
   .ringwrap.over b { color:var(--red); }
   @keyframes flash { 0%,100% { background:var(--card); } 50% { background:#fee2e2; } }
   .card.alarm { animation:flash 1s 6; }
+  .rday { display:flex; justify-content:space-between; align-items:center; }
+  .rentry { display:flex; justify-content:space-between; padding:9px 0; border-bottom:1px solid var(--line); cursor:pointer; }
+  .rentry:last-child { border-bottom:0; }
+  .rtoday { border-left:4px solid var(--green); }
   .refresh { text-align:center; font-size:12px; color:var(--grey); min-height:16px; }
   h2 { font-size:18px; margin:0 0 8px; } h3 { font-size:16px; margin:0 0 6px; }
   a { color:var(--red); }
@@ -92,6 +96,7 @@
     <nav id="tabs" class="hidden">
       <button data-tab="clock" class="on">Clock</button>
       <button data-tab="week">Timesheet</button>
+      <button data-tab="roster">Roster</button>
       <button data-tab="staff">Staff</button>
       <button data-tab="settings">Settings</button>
     </nav>
@@ -110,10 +115,27 @@
         <label>Note (optional)<input id="note" maxlength="300" placeholder="e.g. Started early for delivery"></label>
         <p class="muted" id="gpsNote">Your location is checked when you clock in or out. Please allow location access.</p>
       </div>
+      <div class="card hidden" id="myRosterCard">
+        <h2>My roster</h2>
+        <div id="myRoster"></div>
+      </div>
       <div class="card">
         <h2>This week</h2>
         <div id="myWeek" class="muted">Loading…</div>
       </div>
+    </section>
+
+    <section id="tab-roster" class="hidden">
+      <div class="card">
+        <div class="weeknav"><button id="rPrev">‹</button><b id="rLabel">…</b><button id="rNext">›</button></div>
+        <div class="totals"><div><b id="rHours">0</b>rostered hours</div><div><b id="rCost">$0</b>est. wages</div></div>
+        <div class="row2" style="margin-top:6px">
+          <button class="btn light" id="rCopy" style="font-size:15px">Copy previous week</button>
+          <button class="btn light" id="rEmail" style="font-size:15px">✉️ Email to staff</button>
+        </div>
+      </div>
+      <div id="rDays"></div>
+      <div class="card"><h3>Hours per person</h3><div id="rStaff"></div></div>
     </section>
 
     <section id="tab-week" class="hidden">
@@ -149,6 +171,14 @@
         <label>Allowed radius (metres)<input id="radius" type="number" min="20" max="5000"></label>
       </div>
       <div class="card">
+        <h2>Roster &amp; reminders</h2>
+        <label>Late / early grace (minutes)<input id="grace" type="number" min="0" max="120"></label>
+        <div class="muted">Clocking in later than this after the rostered start, or out this much before the finish, is flagged on the timesheet.</div>
+        <label>Clock-out reminder (minutes after finish, 0 = off)<input id="remindAfter" type="number" min="0" max="720"></label>
+        <label>Closing time (reminder for staff with no roster entry)<input id="closing" type="time"></label>
+        <div class="muted">Staff still clocked in this long after their rostered finish (or closing time) get an email with a clock-out link.</div>
+      </div>
+      <div class="card">
         <h2>Pay</h2>
         <label>Pay fortnight starts on (a Monday)<input id="fortnight" type="date"></label>
         <label>Business name<input id="bizName" maxlength="60"></label>
@@ -175,6 +205,22 @@
   <button class="btn amber" id="smSave">Save only</button>
   <button class="btn grey" id="smReject">Reject shift (no pay)</button>
   <button class="btn light" id="smCancel">Cancel</button>
+</div></div>
+
+<!-- Roster editor -->
+<div class="modal" id="rosterModal"><div class="sheet">
+  <h2 id="roTitle">Roster shift</h2>
+  <label>Staff<select id="roStaff"></select></label>
+  <label>Date<input id="roDate" type="date"></label>
+  <div class="row2">
+    <label>Start<input id="roStart" type="time"></label>
+    <label>Finish<input id="roEnd" type="time"></label>
+  </div>
+  <div class="muted">If the finish is earlier than the start, it counts as the next day.</div>
+  <label>Note (optional)<input id="roNote" maxlength="200" placeholder="e.g. Kitchen, opening"></label>
+  <button class="btn green" id="roSave">Save</button>
+  <button class="btn grey" id="roDelete">Remove from roster</button>
+  <button class="btn light" id="roCancel">Cancel</button>
 </div></div>
 
 <!-- Staff editor -->
@@ -210,6 +256,7 @@
   const B = { page: q.get('page') || '', week: q.get('week') || '', app: 'MaaMadurai', bad: '' };
   const TOKEN = tParam || saved;
   let IS_MGR = false;
+  let roster = null, editingRoster = null;
   let state = null, week = null, staff = [], editing = null, editingStaff = null, cur = 'AUD';
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -262,7 +309,8 @@
   // ---------------- Tabs ----------------
   function openTab(name) {
     document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
-    ['clock', 'week', 'staff', 'settings'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== name));
+    ['clock', 'week', 'roster', 'staff', 'settings'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== name));
+    if (name === 'roster') loadRoster(roster ? roster.weekStart : '');
     show('');
     if (name === 'week') loadWeek(week ? week.weekStart : B.week);
     if (name === 'staff') loadStaff();
@@ -324,6 +372,12 @@
     $('actions').querySelectorAll('button').forEach((b) => (b.onclick = () => doPunch(b.dataset.act)));
     $('breakBox').querySelectorAll('.chip').forEach((c) => (c.onclick = () => { breakMins = +c.dataset.min; store.set('breakMins', breakMins); renderClock(); }));
     startBreakTimer();
+
+    const ro = state.roster || [];
+    $('myRosterCard').classList.toggle('hidden', !ro.length);
+    $('myRoster').innerHTML = ro.map((r) => '<div class="rentry' + (r.today ? ' rtoday' : '') + '" style="cursor:default;padding-left:' + (r.today ? '8px' : '0') + '"><span>' + (r.today ? '<b>Today</b>' : esc(r.day)) + (r.note ? ' <span class="muted">' + esc(r.note) + '</span>' : '') + '</span><b>' + esc(r.start) + '–' + esc(r.end) + '</b></div>').join('');
+    const todayR = ro.find((r) => r.today);
+    if (!o && todayR) $('statusText').textContent = 'You are clocked out · rostered today ' + todayR.start + '–' + todayR.end;
 
     const w = state.week;
     if (!w.shifts.length) { $('myWeek').innerHTML = '<span class="muted">' + esc(w.label) + ': no shifts yet.</span>'; return; }
@@ -480,6 +534,8 @@
         h += '<table><tr><th>Day</th><th>Time</th><th>Brk</th><th>Hrs</th><th></th></tr>';
         p.shifts.forEach((x) => {
           h += '<tr class="shift' + (x.blocking ? ' block' : '') + '" data-id="' + esc(x.id) + '"><td>' + esc(x.day) + '</td><td>' + esc(x.clockIn) + '–' + esc(x.clockOut || '?') + (x.nextDay ? ' (+1)' : '') +
+            (x.rostered ? '<div class="muted">Rostered ' + esc(x.rostered) + '</div>' : '') +
+            ((x.flags || []).length ? '<div>' + x.flags.map((f) => '<span class="tag warn" style="margin:2px 2px 0 0">' + esc(f) + '</span>').join('') + '</div>' : '') +
             (x.reason ? '<div class="muted">' + esc(x.reason) + '</div>' : '') + (x.staffNote ? '<div class="muted">💬 ' + esc(x.staffNote) + '</div>' : '') +
             '</td><td>' + x.breakMin + '</td><td>' + (x.hours === '' ? '' : x.hours) + '</td><td>' + tagFor(x) + '</td></tr>';
         });
@@ -487,6 +543,7 @@
       } else {
         h += '<div class="muted">No shifts</div>';
       }
+      if ((p.noShows || []).length) h += '<div style="margin-top:6px">' + p.noShows.map((n) => '<span class="tag bad" style="margin:2px 2px 0 0">No-show ' + esc(n.day) + ' ' + esc(n.start) + '–' + esc(n.end) + '</span>').join('') + '</div>';
       h += '<button class="btn light small" data-add="' + esc(p.id) + '" data-name="' + esc(p.name) + '" style="margin-top:8px">+ Add shift</button></div>';
     });
     $('weekStaff').innerHTML = h || '<div class="card muted">No staff yet. Add staff in the Staff tab.</div>';
@@ -600,6 +657,9 @@
     $('address').value = s.address || '';
     $('fortnight').value = s.fortnight;
     $('bizName').value = s.name;
+    $('grace').value = s.grace;
+    $('remindAfter').value = s.remindAfter;
+    $('closing').value = s.closing || '';
     $('sheetLink').href = s.sheetUrl;
   }
   $('useLoc').onclick = () => {
@@ -615,8 +675,61 @@
     call('mgrGeocode', TOKEN, $('address').value).then((s) => { renderSettings(s); show(s.message, 'ok'); }).catch(fail);
   };
   $('saveSettings').onclick = () => {
-    call('mgrSaveSettings', TOKEN, { radius: $('radius').value, fortnight: $('fortnight').value, name: $('bizName').value })
+    call('mgrSaveSettings', TOKEN, { radius: $('radius').value, fortnight: $('fortnight').value, name: $('bizName').value,
+      grace: $('grace').value, remindAfter: $('remindAfter').value, closing: $('closing').value })
       .then((s) => { renderSettings(s); show('Settings saved.', 'ok'); }).catch(fail);
+  };
+
+  // ---------------- Roster (manager) ----------------
+  function loadRoster(ws) { return call('mgrGetRoster', TOKEN, ws || '').then(renderRoster).catch(fail); }
+  function renderRoster(r) {
+    roster = r; cur = r.currency || cur;
+    $('rLabel').textContent = r.label;
+    $('rHours').textContent = r.totalHours;
+    $('rCost').textContent = money(r.totalCost);
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
+    $('rDays').innerHTML = r.days.map((d) =>
+      '<div class="card' + (d.date === todayStr ? ' rtoday' : '') + '"><div class="rday"><h3>' + esc(d.day) + '</h3><button class="btn light small" data-radd="' + d.date + '">+ Add</button></div>' +
+      (d.entries.length ? d.entries.map((e) => '<div class="rentry" data-rid="' + esc(e.id) + '"><span>' + esc(e.name) + (e.note ? ' <span class="muted">' + esc(e.note) + '</span>' : '') + '</span><b>' + esc(e.start) + '–' + esc(e.end) + (e.nextDay ? ' (+1)' : '') + '</b></div>').join('')
+        : '<div class="muted">Nobody rostered</div>') + '</div>').join('');
+    $('rDays').querySelectorAll('[data-radd]').forEach((b) => (b.onclick = () => openRoster(null, b.dataset.radd)));
+    $('rDays').querySelectorAll('[data-rid]').forEach((el) => (el.onclick = () => openRoster(el.dataset.rid)));
+    $('rStaff').innerHTML = '<table>' + r.staff.map((p) => '<tr><td>' + esc(p.name) + '</td><td>' + p.hours + ' h</td><td>' + money(p.cost) + '</td></tr>').join('') + '</table>';
+    if (r.message) show(r.message, 'ok');
+  }
+  function shiftRosterWeek(n) {
+    const p = roster.weekStart.split('-').map(Number);
+    return new Date(Date.UTC(p[0], p[1] - 1, p[2] + n)).toISOString().slice(0, 10);
+  }
+  $('rPrev').onclick = () => loadRoster(shiftRosterWeek(-7));
+  $('rNext').onclick = () => loadRoster(shiftRosterWeek(7));
+  $('rCopy').onclick = () => { if (confirm('Copy the previous week\'s roster into ' + roster.label + '?')) call('mgrCopyRoster', TOKEN, roster.weekStart).then(renderRoster).catch(fail); };
+  $('rEmail').onclick = () => { if (confirm('Email each staff member their shifts for ' + roster.label + '?')) call('mgrEmailRoster', TOKEN, roster.weekStart).then((m) => show(m, 'ok')).catch(fail); };
+  let lastRosterStaff = '', lastStart = '', lastEnd = '';
+  function openRoster(id, date) {
+    const e = id ? roster.days.flatMap((d) => d.entries).find((x) => x.id === id) : null;
+    editingRoster = e ? e.id : null;
+    $('roTitle').textContent = e ? 'Edit roster shift' : 'Add to roster';
+    $('roStaff').innerHTML = roster.staff.map((p) => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('');
+    $('roStaff').value = e ? e.staffId : (lastRosterStaff || (roster.staff[0] && roster.staff[0].id) || '');
+    $('roDate').value = e ? e.date : date;
+    $('roStart').value = e ? e.start : lastStart;
+    $('roEnd').value = e ? e.end : lastEnd;
+    $('roNote').value = e ? e.note : '';
+    $('roDelete').classList.toggle('hidden', !e);
+    $('rosterModal').classList.add('on');
+  }
+  $('roCancel').onclick = () => $('rosterModal').classList.remove('on');
+  $('roSave').onclick = () => {
+    const data = { id: editingRoster, staffId: $('roStaff').value, date: $('roDate').value, start: $('roStart').value, end: $('roEnd').value, note: $('roNote').value };
+    call('mgrSaveRoster', TOKEN, data).then((r) => {
+      lastRosterStaff = data.staffId; lastStart = data.start; lastEnd = data.end;
+      $('rosterModal').classList.remove('on'); renderRoster(r);
+    }).catch((e) => alert(e.message || e));
+  };
+  $('roDelete').onclick = () => {
+    if (!confirm('Remove this shift from the roster?')) return;
+    call('mgrDeleteRoster', TOKEN, editingRoster).then((r) => { $('rosterModal').classList.remove('on'); renderRoster(r); }).catch((e) => alert(e.message || e));
   };
 
   // ---------------- Start ----------------
@@ -625,7 +738,7 @@
   warmGps();
   loadClock().then(() => {
     if (IS_MGR && state && !state.locationReady) show('Set the restaurant location in Settings (stand inside the restaurant).', 'info');
-    if (IS_MGR && B.page && B.page !== 'clock') openTab(B.page);
+    if (IS_MGR && ['week', 'roster', 'staff', 'settings'].includes(B.page)) openTab(B.page);
   });
 })();
 </script>

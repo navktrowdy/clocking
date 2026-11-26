@@ -18,8 +18,16 @@ Clock in / clock out app for MaaMadurai staff.
 - **Staff** tab: add staff with name, email and hourly rate. Their sign-in link is emailed automatically. You can resend or reset links and mark people inactive.
 - **Settings** tab: set the restaurant location (stand inside and tap *Use my current location*), the radius, and the pay fortnight start.
 
+**Roster** (manager tab)
+- Plan each person's shifts per day for the week (start, finish, optional note). Overnight shifts are supported.
+- **Copy previous week** fills the week from last week's roster. **✉️ Email to staff** sends everyone their shifts.
+- Shows rostered hours and estimated wages per person.
+- Staff see **My roster** (today and the next 2 weeks) on their clock screen.
+- The Timesheet compares worked shifts with the roster: **Late**, **Left early**, **Not rostered**, and **No-show** for rostered shifts nobody worked. The grace period is in Settings (default 5 min). Pay is still based on actual clock times.
+
 **Automatic**
 - Every day at about 4am, shifts nobody clocked out of are flagged **Missing clock-out** for the manager to fix.
+- Every 30 minutes: anyone still clocked in 60 minutes after their rostered finish gets an email with a **Clock out now** link. If you set a *Closing time* in Settings, it is used for staff with no roster entry. Each shift gets at most one reminder every 6 hours, and reminders are logged in the *Events* tab. You can change or turn this off in Settings.
 - Every Monday at about 7am, the manager is emailed last week's timesheet with a **Review & approve** button.
 
 **Sign-in**: each person gets a personal link by email. They open it once and add it to their home screen. If they lose it, they enter their email on the app page and a new link is sent, but only to an email the manager registered. The manager can reset a link at any time, and the old one stops working.
@@ -34,6 +42,7 @@ Clock in / clock out app for MaaMadurai staff.
 | Events | Every button press with raw GPS coordinates |
 | Timesheets | Approved weekly totals per staff member |
 | Audit log | Every manager change (old value → new value) |
+| Roster | Planned shifts: date, staff, start, finish, note |
 
 ---
 

@@ -21,6 +21,7 @@ const SHEET = {
   EVENTS: 'Events',
   TIMESHEETS: 'Timesheets',
   AUDIT: 'Audit log',
+  ROSTER: 'Roster',
 };
 
 const HEADERS = {
@@ -35,6 +36,7 @@ const HEADERS = {
   'Timesheets': ['Week start', 'Staff ID', 'Name', 'Email', 'Shifts', 'Hours', 'Pay',
     'Approved by', 'Approved at', 'Pay fortnight start'],
   'Audit log': ['Time', 'By', 'Shift ID', 'Change', 'Old value', 'New value'],
+  'Roster': ['Roster ID', 'Date', 'Staff ID', 'Name', 'Start', 'End', 'Note', 'Updated'],
 };
 
 const SETTING = {
@@ -46,6 +48,9 @@ const SETTING = {
   CURRENCY: 'Currency',
   FORTNIGHT: 'Pay fortnight starts',
   MISSING_HOUR: 'Missing clock-out hour',
+  GRACE: 'Late / early grace (minutes)',
+  REMIND_AFTER: 'Clock-out reminder (minutes after finish)',
+  CLOSING: 'Closing time (for staff without a roster)',
 };
 
 const STATUS = { OPEN: 'Open', BREAK: 'On break', DONE: 'Complete', MISSING: 'Missing clock-out' };
@@ -65,6 +70,8 @@ function idx_(name) {
 }
 const ST = idx_('Staff');
 const SH = idx_('Shifts');
+const RO = idx_('Roster');
+const SCHEMA_VERSION = '2'; // bump when sheets / settings / triggers change
 
 // ---------------------------------------------------------------------------
 // Web app entry point
@@ -94,10 +101,13 @@ function doPost(e) {
     mgrApproveWeek: mgrApproveWeek, mgrListStaff: mgrListStaff, mgrSaveStaff: mgrSaveStaff,
     mgrSendLink: mgrSendLink, mgrGetSettings: mgrGetSettings, mgrSaveSettings: mgrSaveSettings,
     mgrGeocode: mgrGeocode,
+    mgrGetRoster: mgrGetRoster, mgrSaveRoster: mgrSaveRoster, mgrDeleteRoster: mgrDeleteRoster,
+    mgrCopyRoster: mgrCopyRoster, mgrEmailRoster: mgrEmailRoster,
   };
   let out;
   try {
     if (!isSetUp_()) throw new Error('The app is not set up yet. Open the script web app link once first.');
+    ensureUpgraded_();
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const fn = api[req.fn];
     if (!fn) throw new Error('Unknown request.');
@@ -126,41 +136,7 @@ function setup() {
   const tz = Session.getScriptTimeZone() || 'Australia/Sydney';
   ss.setSpreadsheetTimeZone(tz);
 
-  Object.keys(HEADERS).forEach(function (name) {
-    let sh = ss.getSheetByName(name);
-    if (!sh) sh = ss.insertSheet(name);
-    if (sh.getLastRow() === 0) {
-      sh.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]).setFontWeight('bold');
-      sh.setFrozenRows(1);
-    }
-  });
-
-  // Text columns (stop Sheets turning dates / tokens into other types)
-  sheet_(SHEET.SHIFTS).getRange('A:F').setNumberFormat('@');
-  sheet_(SHEET.SHIFTS).getRange('G:H').setNumberFormat('yyyy-mm-dd hh:mm');
-  sheet_(SHEET.SHIFTS).getRange('J:J').setNumberFormat('yyyy-mm-dd hh:mm');
-  sheet_(SHEET.STAFF).getRange('A:C').setNumberFormat('@');
-  sheet_(SHEET.STAFF).getRange('E:G').setNumberFormat('@');
-  sheet_(SHEET.TIMESHEETS).getRange('A:D').setNumberFormat('@');
-  sheet_(SHEET.TIMESHEETS).getRange('J:J').setNumberFormat('@');
-
-  // Default settings
-  const set = sheet_(SHEET.SETTINGS);
-  if (set.getLastRow() < 2) {
-    const thisMonday = weekStartOf_(ymd_(new Date()));
-    set.getRange('B:B').setNumberFormat('@');
-    set.getRange(2, 1, 8, 3).setValues([
-      [SETTING.NAME, 'MaaMadurai', ''],
-      [SETTING.ADDRESS, DEFAULT_ADDRESS, 'Used to find the restaurant GPS position if it has not been set from a phone'],
-      [SETTING.LAT, '', 'Set from the app: Manager → Settings → Use my current location (stand inside the restaurant)'],
-      [SETTING.LNG, '', ''],
-      [SETTING.RADIUS, '150', 'Clock-ins further than this from the restaurant need manager approval'],
-      [SETTING.CURRENCY, 'AUD', ''],
-      [SETTING.FORTNIGHT, thisMonday, 'Any Monday that starts a pay fortnight (yyyy-mm-dd)'],
-      [SETTING.MISSING_HOUR, '4', 'Shifts still open after this hour the next morning are flagged "Missing clock-out"'],
-    ]);
-    set.autoResizeColumns(1, 3);
-  }
+  ensureSheets_();
 
   // Owner becomes the first manager
   const owner = Session.getEffectiveUser().getEmail();
@@ -175,11 +151,73 @@ function setup() {
 
   clearCache_();
   installTriggers_();
-  PropertiesService.getScriptProperties().setProperty('SETUP_DONE', 'yes');
+  PropertiesService.getScriptProperties().setProperties({ SETUP_DONE: 'yes', SCHEMA: SCHEMA_VERSION });
 
   const me = readStaff_().filter(function (s) { return s.email === owner.toLowerCase(); })[0];
   if (me) sendSignInLink_(me);
   return owner;
+}
+
+/** Creates any missing tabs, column formats and settings rows. Safe to run again. */
+function ensureSheets_() {
+  const ss = ss_();
+  Object.keys(HEADERS).forEach(function (name) {
+    let sh = ss.getSheetByName(name);
+    if (!sh) { sh = ss.insertSheet(name); if (MEMO_.sheets) delete MEMO_.sheets[name]; }
+    if (sh.getLastRow() === 0) {
+      sh.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+  });
+  // Text columns (stop Sheets turning dates / times / tokens into other types)
+  sheet_(SHEET.SHIFTS).getRange('A:F').setNumberFormat('@');
+  sheet_(SHEET.SHIFTS).getRange('G:H').setNumberFormat('yyyy-mm-dd hh:mm');
+  sheet_(SHEET.SHIFTS).getRange('J:J').setNumberFormat('yyyy-mm-dd hh:mm');
+  sheet_(SHEET.STAFF).getRange('A:C').setNumberFormat('@');
+  sheet_(SHEET.STAFF).getRange('E:G').setNumberFormat('@');
+  sheet_(SHEET.TIMESHEETS).getRange('A:D').setNumberFormat('@');
+  sheet_(SHEET.TIMESHEETS).getRange('J:J').setNumberFormat('@');
+  sheet_(SHEET.ROSTER).getRange('A:G').setNumberFormat('@');
+  sheet_(SHEET.SETTINGS).getRange('B:B').setNumberFormat('@');
+
+  const defaults = [
+    [SETTING.NAME, 'MaaMadurai', ''],
+    [SETTING.ADDRESS, DEFAULT_ADDRESS, 'Used to find the restaurant GPS position if it has not been set from a phone'],
+    [SETTING.LAT, '', 'Set from the app: Manager → Settings → Use my current location (stand inside the restaurant)'],
+    [SETTING.LNG, '', ''],
+    [SETTING.RADIUS, '150', 'Clock-ins further than this from the restaurant need manager approval'],
+    [SETTING.CURRENCY, 'AUD', ''],
+    [SETTING.FORTNIGHT, weekStartOf_(ymd_(new Date())), 'Any Monday that starts a pay fortnight (yyyy-mm-dd)'],
+    [SETTING.MISSING_HOUR, '4', 'Shifts still open after this hour the next morning are flagged "Missing clock-out"'],
+    [SETTING.GRACE, '5', 'Clocking in this many minutes after the rostered start (or out this much before the end) is flagged'],
+    [SETTING.REMIND_AFTER, '60', 'Email staff who are still clocked in this long after their rostered finish. 0 = off'],
+    [SETTING.CLOSING, '', 'e.g. 22:30. Used for the clock-out reminder when someone has no roster entry. Blank = only rostered staff are reminded'],
+  ];
+  const have = {};
+  rows_(SHEET.SETTINGS).forEach(function (r) { have[String(r[0])] = true; });
+  const missing = defaults.filter(function (d) { return !have[d[0]]; });
+  if (missing.length) {
+    const set = sheet_(SHEET.SETTINGS);
+    set.getRange(set.getLastRow() + 1, 1, missing.length, 3).setValues(missing);
+    set.autoResizeColumns(1, 3);
+  }
+  clearCache_();
+}
+
+/** Upgrades an existing install (new tabs, settings, triggers) the first time new code runs. */
+function ensureUpgraded_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('SCHEMA') === SCHEMA_VERSION) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    if (props.getProperty('SCHEMA') === SCHEMA_VERSION) return;
+    ensureSheets_();
+    installTriggers_();
+    props.setProperty('SCHEMA', SCHEMA_VERSION);
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function isSetUp_() {
@@ -188,8 +226,9 @@ function isSetUp_() {
 
 function installTriggers_() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (['dailyCheck', 'weeklyReminder'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
+    if (['dailyCheck', 'weeklyReminder', 'clockOutReminder'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
   });
+  ScriptApp.newTrigger('clockOutReminder').timeBased().everyMinutes(30).create();
   ScriptApp.newTrigger('dailyCheck').timeBased().everyDays(1).atHour(4).create();
   ScriptApp.newTrigger('weeklyReminder').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(7).create();
 }
@@ -224,6 +263,11 @@ function getState(token) {
 }
 
 function buildState_(user, s, shifts) {
+  const today = ymd_(new Date());
+  const upcoming = readRoster_(today, addDays_(today, 13))
+    .filter(function (r) { return r.staffId === user.id; })
+    .slice(0, 8)
+    .map(function (r) { return { day: niceDate_(r.date), date: r.date, start: r.start, end: r.end, note: r.note, today: r.date === today }; });
   const open = openShiftFor_(shifts, user.id);
   const week = weekStartOf_(ymd_(new Date()));
   const mine = shifts.filter(function (x) { return x.staffId === user.id && x.weekStart === week; });
@@ -244,6 +288,7 @@ function buildState_(user, s, shifts) {
       onBreakSinceMs: open.onBreakSince instanceof Date ? open.onBreakSince.getTime() : null,
       inLocation: open.inLocation,
     } : null,
+    roster: upcoming,
     week: {
       label: weekLabel_(week),
       shifts: mine.map(staffShiftView_), // pay & rate are never sent to staff screens
@@ -347,17 +392,22 @@ function mgrGetWeek(token, weekStart) {
   const shifts = readShifts_();
   markMissing_(shifts);
   const inWeek = shifts.filter(function (x) { return x.weekStart === weekStart; });
+  const rosterCheck = compareRoster_(inWeek, readRoster_(weekStart, addDays_(weekStart, 6)), s);
   const byStaff = {};
   staff.forEach(function (p) { byStaff[p.id] = { id: p.id, name: p.name, active: p.active, shifts: [], hours: 0, pay: 0 }; });
   inWeek.forEach(function (x) {
     if (!byStaff[x.staffId]) byStaff[x.staffId] = { id: x.staffId, name: x.name, active: false, shifts: [], hours: 0, pay: 0 };
     const b = byStaff[x.staffId];
-    b.shifts.push(shiftView_(x));
+    const v = shiftView_(x);
+    v.flags = rosterCheck.flags[x.id] || [];
+    v.rostered = rosterCheck.rostered[x.id] || '';
+    b.shifts.push(v);
     if (x.approval !== APPROVAL.REJECTED) { b.hours += num_(x.hours); b.pay += num_(x.pay); }
   });
   const list = Object.keys(byStaff).map(function (k) { return byStaff[k]; })
     .filter(function (b) { return b.active || b.shifts.length; })
     .map(function (b) {
+      b.noShows = rosterCheck.noShows[b.id] || [];
       b.shifts.sort(function (a, c) { return a.sortKey - c.sortKey; });
       b.hours = round2_(b.hours); b.pay = round2_(b.pay);
       return b;
@@ -580,6 +630,7 @@ function mgrGetSettings(token) {
   return {
     name: s[SETTING.NAME], address: s[SETTING.ADDRESS] || DEFAULT_ADDRESS, lat: s[SETTING.LAT], lng: s[SETTING.LNG], radius: s[SETTING.RADIUS],
     currency: s[SETTING.CURRENCY], fortnight: s[SETTING.FORTNIGHT], sheetUrl: ss_().getUrl(),
+    grace: s[SETTING.GRACE] || '5', remindAfter: s[SETTING.REMIND_AFTER] || '60', closing: s[SETTING.CLOSING] || '',
   };
 }
 
@@ -603,6 +654,20 @@ function mgrSaveSettings(token, data) {
     upd[SETTING.FORTNIGHT] = weekStartOf_(data.fortnight);
   }
   if (data.name) upd[SETTING.NAME] = String(data.name).slice(0, 60);
+  if (data.grace !== undefined && data.grace !== '') {
+    const g = Number(data.grace);
+    if (!(g >= 0 && g <= 120)) throw new Error('Grace must be 0–120 minutes.');
+    upd[SETTING.GRACE] = String(Math.round(g));
+  }
+  if (data.remindAfter !== undefined && data.remindAfter !== '') {
+    const m = Number(data.remindAfter);
+    if (!(m >= 0 && m <= 720)) throw new Error('Reminder must be 0–720 minutes (0 = off).');
+    upd[SETTING.REMIND_AFTER] = String(Math.round(m));
+  }
+  if (data.closing !== undefined) {
+    if (data.closing && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(data.closing)) throw new Error('Closing time must look like 22:30.');
+    upd[SETTING.CLOSING] = data.closing ? hmText_(data.closing) : '';
+  }
   saveSettings_(upd);
   return mgrGetSettings(token);
 }
@@ -677,6 +742,284 @@ function markMissing_(shifts) {
       x.updated = now;
       writeShift_(x);
     }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Roster
+// ---------------------------------------------------------------------------
+
+/** 75 → "1 h 15 min" */
+function fmtMin_(n) {
+  n = Math.round(n);
+  return n < 60 ? n + ' min' : Math.floor(n / 60) + ' h' + (n % 60 ? ' ' + (n % 60) + ' min' : '');
+}
+
+/** Roster entries with fromYmd <= date <= toYmd, sorted by date and start. */
+function readRoster_(fromYmd, toYmd) {
+  const sh = sheet_(SHEET.ROSTER);
+  if (!sh) return [];
+  const out = [];
+  rows_(SHEET.ROSTER).forEach(function (r, i) {
+    const date = r[RO['Date']] instanceof Date ? ymd_(r[RO['Date']]) : String(r[RO['Date']]).trim();
+    if (!r[RO['Roster ID']] || date < fromYmd || date > toYmd) return;
+    out.push({
+      row: i + 2, id: String(r[RO['Roster ID']]), date: date, staffId: String(r[RO['Staff ID']]),
+      name: String(r[RO['Name']]), start: hmText_(r[RO['Start']]), end: hmText_(r[RO['End']]), note: String(r[RO['Note']] || ''),
+    });
+  });
+  return out.sort(function (a, b) { return (a.date + a.start) < (b.date + b.start) ? -1 : 1; });
+}
+
+/** Accepts "9:30", "09:30" or a time value typed straight into the sheet. */
+function hmText_(v) {
+  if (v instanceof Date) return fmt_(v, 'HH:mm');
+  const m = String(v || '').trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? ('0' + m[1]).slice(-2) + ':' + m[2] : '';
+}
+
+/** Start / end Date objects of a roster entry (end on the next day if it is earlier than start). */
+function rosterTimes_(r) {
+  if (!r.start || !r.end) return null;
+  const start = parseLocal_(r.date, r.start);
+  let end = parseLocal_(r.date, r.end);
+  if (end <= start) end = parseLocal_(addDays_(r.date, 1), r.end);
+  return { start: start, end: end };
+}
+
+function rosterView_(r) {
+  const t = rosterTimes_(r);
+  return { id: r.id, date: r.date, day: niceDate_(r.date), staffId: r.staffId, name: r.name, start: r.start, end: r.end,
+    note: r.note, hours: t ? round2_((t.end - t.start) / 3600000) : 0, nextDay: !!(t && ymd_(t.end) !== r.date) };
+}
+
+/**
+ * Compares worked shifts with the roster.
+ * flags[shiftId]   e.g. ['Late 12 min', 'Left early 20 min'] or ['Not rostered']
+ * rostered[shiftId] e.g. '10:00–15:00'
+ * noShows[staffId] rostered shifts in the past with no matching worked shift
+ */
+function compareRoster_(shifts, roster, s) {
+  const grace = Math.max(0, parseInt(s[SETTING.GRACE], 10) || 5);
+  const used = {}, flags = {}, rostered = {}, noShows = {};
+  const now = new Date();
+  shifts.slice().sort(function (a, b) { return a.clockIn - b.clockIn; }).forEach(function (x) {
+    if (x.approval === APPROVAL.REJECTED || !(x.clockIn instanceof Date)) return;
+    const options = roster.filter(function (r) { return r.staffId === x.staffId && r.date === x.date && !used[r.id] && rosterTimes_(r); });
+    if (!options.length) { flags[x.id] = ['Not rostered']; return; }
+    options.sort(function (a, b) { return Math.abs(rosterTimes_(a).start - x.clockIn) - Math.abs(rosterTimes_(b).start - x.clockIn); });
+    const r = options[0], t = rosterTimes_(r);
+    used[r.id] = true;
+    rostered[x.id] = r.start + '–' + r.end;
+    const f = [];
+    const lateMin = Math.round((x.clockIn - t.start) / 60000);
+    if (lateMin > grace) f.push('Late ' + fmtMin_(lateMin));
+    if (x.clockOut instanceof Date) {
+      const earlyMin = Math.round((t.end - x.clockOut) / 60000);
+      if (earlyMin > grace) f.push('Left early ' + fmtMin_(earlyMin));
+    }
+    flags[x.id] = f;
+  });
+  roster.forEach(function (r) {
+    const t = rosterTimes_(r);
+    if (used[r.id] || !t || t.start > now) return;
+    (noShows[r.staffId] = noShows[r.staffId] || []).push({ day: niceDate_(r.date), start: r.start, end: r.end });
+  });
+  return { flags: flags, rostered: rostered, noShows: noShows };
+}
+
+function mgrGetRoster(token, weekStart) {
+  auth_(token, true);
+  const s = settings_();
+  const thisWeek = weekStartOf_(ymd_(new Date()));
+  weekStart = /^\d{4}-\d{2}-\d{2}$/.test(weekStart || '') ? weekStartOf_(weekStart) : thisWeek;
+  const entries = readRoster_(weekStart, addDays_(weekStart, 6)).map(rosterView_);
+  const staff = readStaff_().filter(function (p) { return p.active; });
+  const totals = {};
+  entries.forEach(function (e) { totals[e.staffId] = (totals[e.staffId] || 0) + e.hours; });
+  return {
+    weekStart: weekStart,
+    label: weekLabel_(weekStart),
+    days: [0, 1, 2, 3, 4, 5, 6].map(function (i) {
+      const d = addDays_(weekStart, i);
+      return { date: d, day: niceDate_(d), entries: entries.filter(function (e) { return e.date === d; }) };
+    }),
+    staff: staff.map(function (p) {
+      const h = round2_(totals[p.id] || 0);
+      return { id: p.id, name: p.name, hours: h, cost: round2_(h * num_(p.rate)) };
+    }),
+    totalHours: round2_(entries.reduce(function (a, e) { return a + e.hours; }, 0)),
+    totalCost: round2_(staff.reduce(function (a, p) { return a + (totals[p.id] || 0) * num_(p.rate); }, 0)),
+    currency: s[SETTING.CURRENCY] || 'AUD',
+  };
+}
+
+/** data: {id?, staffId, date, start, end, note} */
+function mgrSaveRoster(token, data) {
+  const mgr = auth_(token, true);
+  const p = readStaff_().filter(function (x) { return x.id === data.staffId; })[0];
+  if (!p) throw new Error('Choose a staff member.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) throw new Error('Choose a date.');
+  const hmRe = /^([01]?\d|2[0-3]):[0-5]\d$/;
+  if (!hmRe.test(data.start || '') || !hmRe.test(data.end || '')) throw new Error('Enter start and finish times like 10:00.');
+  const start = hmText_(data.start), end = hmText_(data.end);
+  if (start === end) throw new Error('Start and finish cannot be the same time.');
+  const note = String(data.note || '').slice(0, 200);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = sheet_(SHEET.ROSTER);
+    if (data.id) {
+      const r = readRoster_('0000-00-00', '9999-12-31').filter(function (x) { return x.id === data.id; })[0];
+      if (!r) throw new Error('Roster entry not found.');
+      sh.getRange(r.row, 1, 1, 8).setValues([[r.id, data.date, p.id, p.name, start, end, note, new Date()]]);
+    } else {
+      appendRow_(SHEET.ROSTER, [newId_('R'), data.date, p.id, p.name, start, end, note, new Date()]);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  const out = mgrGetRoster(token, data.date);
+  out.message = 'Saved ' + p.name + ' ' + niceDate_(data.date) + ' ' + start + '–' + end + '.';
+  return out;
+}
+
+function mgrDeleteRoster(token, id) {
+  auth_(token, true);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let date;
+  try {
+    const r = readRoster_('0000-00-00', '9999-12-31').filter(function (x) { return x.id === id; })[0];
+    if (!r) throw new Error('Roster entry not found.');
+    date = r.date;
+    sheet_(SHEET.ROSTER).deleteRow(r.row);
+  } finally {
+    lock.releaseLock();
+  }
+  const out = mgrGetRoster(token, date);
+  out.message = 'Removed.';
+  return out;
+}
+
+/** Copies the previous week's roster into weekStart (skips entries that already exist). */
+function mgrCopyRoster(token, weekStart) {
+  auth_(token, true);
+  weekStart = weekStartOf_(weekStart);
+  const from = addDays_(weekStart, -7);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let added = 0;
+  try {
+    const existing = readRoster_(weekStart, addDays_(weekStart, 6));
+    const key = function (e) { return e.staffId + '|' + e.date + '|' + e.start; };
+    const have = {};
+    existing.forEach(function (e) { have[key(e)] = true; });
+    const active = {};
+    readStaff_().forEach(function (p) { if (p.active) active[p.id] = p; });
+    const rows = [];
+    readRoster_(from, addDays_(from, 6)).forEach(function (e) {
+      const copy = { staffId: e.staffId, date: addDays_(e.date, 7), start: e.start };
+      if (have[key(copy)] || !active[e.staffId]) return;
+      rows.push([newId_('R'), copy.date, e.staffId, active[e.staffId].name, e.start, e.end, e.note, new Date()]);
+    });
+    if (rows.length) {
+      const sh = sheet_(SHEET.ROSTER);
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, 8).setValues(rows);
+    }
+    added = rows.length;
+  } finally {
+    lock.releaseLock();
+  }
+  const out = mgrGetRoster(token, weekStart);
+  out.message = added ? 'Copied ' + added + ' shift(s) from the previous week.' : 'Nothing to copy (previous week is empty or already copied).';
+  return out;
+}
+
+/** Emails each staff member their shifts for the week. */
+function mgrEmailRoster(token, weekStart) {
+  auth_(token, true);
+  weekStart = weekStartOf_(weekStart);
+  const s = settings_();
+  const biz = s[SETTING.NAME] || 'MaaMadurai';
+  const entries = readRoster_(weekStart, addDays_(weekStart, 6));
+  let sent = 0;
+  readStaff_().forEach(function (p) {
+    if (!p.active || !p.email) return;
+    const mine = entries.filter(function (e) { return e.staffId === p.id; });
+    if (!mine.length) return;
+    const td = 'style="padding:6px 10px;border-bottom:1px solid #eee"';
+    const rows = mine.map(function (e) {
+      return '<tr><td ' + td + '>' + niceDate_(e.date) + '</td><td ' + td + '><b>' + e.start + '–' + e.end + '</b></td><td ' + td + '>' + esc_(e.note) + '</td></tr>';
+    }).join('');
+    MailApp.sendEmail({
+      to: p.email,
+      subject: biz + ': your roster for ' + weekLabel_(weekStart),
+      body: 'Hi ' + p.name + ',\n\nYour shifts for ' + weekLabel_(weekStart) + ':\n' +
+        mine.map(function (e) { return '- ' + niceDate_(e.date) + ' ' + e.start + '–' + e.end + (e.note ? ' (' + e.note + ')' : ''); }).join('\n') +
+        '\n\nOpen the app: ' + link_(p.token),
+      htmlBody: '<div style="font-family:Arial,sans-serif;font-size:15px"><p>Hi ' + esc_(p.name) + ',</p>' +
+        '<p>Your shifts for <b>' + weekLabel_(weekStart) + '</b>:</p><table style="border-collapse:collapse;font-size:14px">' + rows + '</table>' +
+        '<p><a href="' + link_(p.token) + '">Open the clock app</a> to see your roster any time.</p>' +
+        '<p>Thanks,<br>' + esc_(biz) + '</p></div>',
+      name: biz + ' Clocking',
+    });
+    sent++;
+  });
+  return sent ? 'Roster emailed to ' + sent + ' staff.' : 'No one is rostered that week.';
+}
+
+// ---------------------------------------------------------------------------
+// Clock-out reminder (runs every 30 minutes)
+// ---------------------------------------------------------------------------
+
+function clockOutReminder() {
+  const s = settings_();
+  const after = parseInt(s[SETTING.REMIND_AFTER], 10);
+  if (!(after > 0)) return;
+  const closing = hmText_(s[SETTING.CLOSING]);
+  const now = new Date();
+  const open = readShifts_(RECENT_ROWS).filter(function (x) {
+    return (x.status === STATUS.OPEN || x.status === STATUS.BREAK) && x.clockIn instanceof Date;
+  });
+  if (!open.length) return;
+  const today = ymd_(now);
+  const roster = readRoster_(addDays_(today, -2), today);
+  const staff = readStaff_();
+  const cache = CacheService.getScriptCache();
+  const biz = s[SETTING.NAME] || 'MaaMadurai';
+
+  open.forEach(function (x) {
+    if (cache.get('remind:' + x.id)) return;
+    let finish = null, why = '';
+    roster.filter(function (r) { return r.staffId === x.staffId && r.date === x.date; }).forEach(function (r) {
+      const t = rosterTimes_(r);
+      if (t && t.end > x.clockIn && (!finish || t.end > finish)) { finish = t.end; why = 'you were rostered until ' + r.end; }
+    });
+    if (!finish && closing) {
+      finish = parseLocal_(x.date, closing);
+      if (finish <= x.clockIn) finish = parseLocal_(addDays_(x.date, 1), closing);
+      why = 'closing time is ' + closing;
+    }
+    if (!finish || now - finish < after * 60000) return;
+    const p = staff.filter(function (q) { return q.id === x.staffId; })[0];
+    if (!p || !p.email || !p.active) return;
+
+    const url = link_(p.token);
+    MailApp.sendEmail({
+      to: p.email,
+      subject: biz + ': you are still clocked in',
+      body: 'Hi ' + p.name + ',\n\nYou are still clocked in since ' + hm_(x.clockIn) + ' (' + why + ').\n' +
+        'If you have finished, please clock out now: ' + url + '\n\nIf you forgot and left earlier, tell your manager what time you finished.',
+      htmlBody: '<div style="font-family:Arial,sans-serif;font-size:15px"><p>Hi ' + esc_(p.name) + ',</p>' +
+        '<p>You are <b>still clocked in</b> since ' + hm_(x.clockIn) + ' (' + esc_(why) + ').</p>' +
+        '<p><a href="' + url + '" style="background:#b91c1c;color:#fff;padding:12px 18px;border-radius:8px;text-decoration:none;display:inline-block">Clock out now</a></p>' +
+        '<p>If you forgot and left earlier, tell your manager what time you finished so they can fix it.</p>' +
+        '<p style="color:#666;font-size:13px">If the button does not work: ' + url + '</p></div>',
+      name: biz + ' Clocking',
+    });
+    cache.put('remind:' + x.id, '1', 21600); // at most one reminder every 6 hours per shift
+    appendRow_(SHEET.EVENTS, [now, p.id, p.name, 'REMINDER', '', '', '', '', '', 'Clock-out reminder emailed (' + why + ')', x.id]);
   });
 }
 
