@@ -52,6 +52,18 @@
   .loading { position:fixed; inset:0; background:rgba(255,255,255,.6); display:none; align-items:center; justify-content:center; z-index:30; font-size:18px; }
   .loading.on { display:flex; }
   .hidden { display:none !important; }
+  .chips { display:flex; gap:8px; margin-top:12px; }
+  .chip { flex:1; padding:12px 0; border-radius:12px; border:2px solid #e5e7eb; background:#fff; font-size:16px; font-weight:600; color:#374151; }
+  .chip.on { border-color:var(--amber); background:#fef3c7; color:#92400e; }
+  .ringwrap { position:relative; width:220px; height:220px; margin:6px auto 2px; }
+  .ringwrap svg { transform:rotate(-90deg); }
+  .ringtxt { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+  .ringtxt b { font-size:44px; font-variant-numeric:tabular-nums; }
+  .ringtxt span { color:var(--grey); font-size:14px; }
+  .ringwrap.over b { color:var(--red); }
+  @keyframes flash { 0%,100% { background:var(--card); } 50% { background:#fee2e2; } }
+  .card.alarm { animation:flash 1s 6; }
+  .refresh { text-align:center; font-size:12px; color:var(--grey); min-height:16px; }
   h2 { font-size:18px; margin:0 0 8px; } h3 { font-size:16px; margin:0 0 6px; }
   a { color:var(--red); }
 </style>
@@ -92,7 +104,9 @@
         <div class="big" id="clockNow">--:--</div>
         <div class="sub" id="dateNow"></div>
         <div class="status" id="statusText">Loading…</div>
+        <div id="breakBox"></div>
         <div id="actions"></div>
+        <div class="refresh" id="refreshNote"></div>
         <label>Note (optional)<input id="note" maxlength="300" placeholder="e.g. Started early for delivery"></label>
         <p class="muted" id="gpsNote">Your location is checked when you clock in or out. Please allow location access.</p>
       </div>
@@ -199,11 +213,15 @@
   let state = null, week = null, staff = [], editing = null, editingStaff = null, cur = 'AUD';
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const dist = (m) => (m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km');
   const money = (n) => (cur === 'AUD' ? '$' : cur + ' ') + Number(n || 0).toFixed(2);
   document.querySelectorAll('.appname').forEach((e) => (e.textContent = (B.app || 'MaaMadurai') + ' Clock'));
 
+  let quietNext = false;
+  function quietCall(fn, ...args) { quietNext = true; return call(fn, ...args); }
   function call(fn, ...args) {
-    $('loading').classList.add('on');
+    const quiet = quietNext; quietNext = false;
+    if (!quiet) $('loading').classList.add('on');
     // text/plain avoids a CORS preflight, which Apps Script does not support
     return fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: fn, args: args }) })
       .then((r) => r.json())
@@ -264,24 +282,48 @@
   }
   tick(); setInterval(tick, 10000);
 
+  const STATE_KEY = 'clockState:' + TOKEN.slice(0, 8);
+  const PLAN_KEY = 'breakPlan:' + TOKEN.slice(0, 8);
+  const store = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+  let breakMins = store.get('breakMins') || 30;
+  let breakTimer = null, alarmedAt = 0, audioCtx = null, wakeLock = null;
+
+  function setState(s) {
+    state = s;
+    store.set(STATE_KEY, s);
+    document.querySelectorAll('.appname').forEach((e) => (e.textContent = (s.appName || 'MaaMadurai') + ' Clock'));
+    if (s.role === 'Manager' && !IS_MGR) enableManager();
+    renderClock();
+  }
+
   function renderClock() {
     cur = state.currency || 'AUD';
     $('who').textContent = state.name + (state.role === 'Manager' ? ' · Manager' : '');
     const o = state.open;
-    let status, btns;
+    let status, btns, box = '';
     if (!o) {
       status = 'You are clocked out';
       btns = '<button class="btn green" data-act="IN">Clock in</button>';
     } else if (o.status === 'On break') {
       status = '☕ On break since ' + o.onBreakSince;
+      box = '<div class="ringwrap" id="ring"><svg width="220" height="220"><circle cx="110" cy="110" r="96" stroke="#f3f4f6" stroke-width="16" fill="none"/>' +
+        '<circle id="ringArc" cx="110" cy="110" r="96" stroke="#b45309" stroke-width="16" fill="none" stroke-linecap="round" stroke-dasharray="603.2" stroke-dashoffset="0"/></svg>' +
+        '<div class="ringtxt"><b id="ringTime">--:--</b><span id="ringSub"></span></div></div>';
       btns = '<button class="btn amber" data-act="BREAK_END">End break</button><button class="btn" data-act="OUT">Clock out</button>';
     } else {
       status = '✅ Clocked in since ' + o.clockIn + (o.breakMin ? ' · break ' + o.breakMin + ' min' : '');
-      btns = '<button class="btn amber" data-act="BREAK_START">Start break</button><button class="btn" data-act="OUT">Clock out</button>';
+      box = '<div class="chips">' + [15, 30, 45, 60].map((m) => '<button class="chip' + (m === breakMins ? ' on' : '') + '" data-min="' + m + '">' + (m === 60 ? '1 hr' : m + ' min') + '</button>').join('') + '</div>';
+      btns = '<button class="btn amber" data-act="BREAK_START">Start ' + (breakMins === 60 ? '1 hr' : breakMins + ' min') + ' break</button><button class="btn" data-act="OUT">Clock out</button>';
     }
     $('statusText').textContent = status;
+    $('breakBox').innerHTML = box;
     $('actions').innerHTML = btns;
     $('actions').querySelectorAll('button').forEach((b) => (b.onclick = () => doPunch(b.dataset.act)));
+    $('breakBox').querySelectorAll('.chip').forEach((c) => (c.onclick = () => { breakMins = +c.dataset.min; store.set('breakMins', breakMins); renderClock(); }));
+    startBreakTimer();
 
     const w = state.week;
     if (!w.shifts.length) { $('myWeek').innerHTML = '<span class="muted">' + esc(w.label) + ': no shifts yet.</span>'; return; }
@@ -293,38 +335,126 @@
     $('myWeek').innerHTML = h;
   }
 
+  // ---------------- Break timer ----------------
+  function currentPlan() {
+    const o = state && state.open;
+    if (!o || o.status !== 'On break' || !o.onBreakSinceMs) return null;
+    const p = store.get(PLAN_KEY);
+    return { since: o.onBreakSinceMs, mins: p && p.since === o.onBreakSinceMs ? p.mins : 0 };
+  }
+  function startBreakTimer() {
+    clearInterval(breakTimer);
+    const plan = currentPlan();
+    if (!plan) { releaseWake(); return; }
+    const draw = () => {
+      if (!$('ringTime')) return;
+      const elapsed = Math.max(0, Date.now() - plan.since);
+      const mmss = (ms) => { const t = Math.round(ms / 1000); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+      if (!plan.mins) { // no planned length (e.g. started on another phone): count up
+        $('ringTime').textContent = mmss(elapsed);
+        $('ringSub').textContent = 'on break';
+        return;
+      }
+      const total = plan.mins * 60000, left = total - elapsed;
+      const back = new Date(plan.since + total).toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', timeZone: 'Australia/Sydney' });
+      $('ringArc').setAttribute('stroke-dashoffset', String(603.2 * Math.min(1, elapsed / total)));
+      $('ring').classList.toggle('over', left <= 0);
+      if (left > 0) {
+        $('ringTime').textContent = mmss(left);
+        $('ringSub').textContent = 'left · back at ' + back;
+      } else {
+        $('ringTime').textContent = '+' + mmss(-left);
+        $('ringSub').textContent = 'break over: tap End break';
+        // alarm when the break ends, then a reminder every 2 minutes (max 5)
+        if (!alarmedAt || (Date.now() - alarmedAt > 120000 && -left < 600000)) { alarmedAt = Date.now(); alarm(); }
+      }
+    };
+    draw();
+    breakTimer = setInterval(draw, 1000);
+  }
+  function unlockAudio() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain(); // silent blip unlocks iOS audio
+      g.gain.value = 0.0001; o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.05);
+    } catch (e) {}
+  }
+  function alarm() {
+    try { if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 800]); } catch (e) {}
+    try {
+      if (!audioCtx) return;
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const t0 = audioCtx.currentTime;
+      [0, 0.35, 0.7, 1.4, 1.75, 2.1].forEach((d) => {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'square'; o.frequency.value = 880;
+        g.gain.setValueAtTime(0.0001, t0 + d); g.gain.exponentialRampToValueAtTime(0.4, t0 + d + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.25);
+        o.connect(g); g.connect(audioCtx.destination); o.start(t0 + d); o.stop(t0 + d + 0.3);
+      });
+    } catch (e) {}
+    const card = $('statusText').closest('.card');
+    card.classList.remove('alarm'); void card.offsetWidth; card.classList.add('alarm');
+  }
+  function holdWake() {
+    try { if (navigator.wakeLock && !wakeLock) navigator.wakeLock.request('screen').then((l) => { wakeLock = l; l.addEventListener('release', () => (wakeLock = null)); }).catch(() => {}); } catch (e) {}
+  }
+  function releaseWake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (currentPlan()) holdWake();
+    warmGps();
+    if (state) quietCall('getState', TOKEN).then(setState).catch(() => {});
+  });
+
+  // ---------------- Location (warmed up in the background) ----------------
+  let lastFix = null, watchId = null, watchStop = null;
+  function warmGps() {
+    if (!navigator.geolocation || watchId !== null) return;
+    watchId = navigator.geolocation.watchPosition(
+      (p) => { lastFix = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() }; },
+      () => {}, { enableHighAccuracy: true, maximumAge: 30000, timeout: 30000 });
+    clearTimeout(watchStop);
+    watchStop = setTimeout(() => { navigator.geolocation.clearWatch(watchId); watchId = null; }, 180000); // save battery
+  }
   function getLocation() {
+    if (lastFix && Date.now() - lastFix.t < 60000 && lastFix.acc <= 200) return Promise.resolve(lastFix);
     return new Promise((resolve) => {
       if (!navigator.geolocation) return resolve({ error: 'Location not supported' });
       navigator.geolocation.getCurrentPosition(
         (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }),
-        (e) => resolve({ error: e.message || 'Location denied' }),
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+        (e) => resolve(lastFix && Date.now() - lastFix.t < 300000 ? lastFix : { error: e.message || 'Location denied' }),
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
     });
   }
 
   function doPunch(action) {
     const needsLoc = action === 'IN' || action === 'OUT';
-    if (needsLoc) $('loading').textContent = 'Getting your location…';
+    if (action === 'BREAK_START') { unlockAudio(); holdWake(); }
+    if (action === 'BREAK_END' || action === 'OUT') { alarmedAt = 0; releaseWake(); }
+    const label = { IN: 'Clocking in…', OUT: 'Clocking out…', BREAK_START: 'Starting break…', BREAK_END: 'Ending break…' }[action];
+    $('loading').textContent = label;
     $('loading').classList.add('on');
     (needsLoc ? getLocation() : Promise.resolve(null)).then((loc) => {
-      $('loading').textContent = 'Please wait…';
-      return call('punch', TOKEN, action, loc, $('note').value);
+      return call('punch', TOKEN, action, loc ? { lat: loc.lat, lng: loc.lng, acc: loc.acc, error: loc.error } : null, $('note').value);
     }).then((r) => {
-      state = r.state; $('note').value = '';
-      renderClock();
+      $('loading').textContent = 'Please wait…';
+      if (action === 'BREAK_START' && r.state.open) store.set(PLAN_KEY, { since: r.state.open.onBreakSinceMs, mins: breakMins });
+      $('note').value = '';
+      setState(r.state);
       show(r.message, /manager/.test(r.message) ? 'info' : 'ok');
     }).catch((e) => { $('loading').classList.remove('on'); $('loading').textContent = 'Please wait…'; fail(e); });
   }
 
   function loadClock() {
-    return call('getState', TOKEN).then((s) => {
-      state = s;
-      document.querySelectorAll('.appname').forEach((e) => (e.textContent = (s.appName || 'MaaMadurai') + ' Clock'));
-      if (s.role === 'Manager' && !IS_MGR) enableManager();
-      renderClock();
+    $('refreshNote').textContent = state ? 'Updating…' : '';
+    return quietCall('getState', TOKEN).then((s) => {
+      $('refreshNote').textContent = '';
+      setState(s);
     }).catch((e) => {
-      if (/sign-in link/.test(e.message)) { try { localStorage.removeItem('clockToken'); } catch (x) {} showLogin(true); }
+      $('refreshNote').textContent = '';
+      if (/sign-in link/.test(e.message)) { try { localStorage.removeItem('clockToken'); localStorage.removeItem(STATE_KEY); } catch (x) {} showLogin(true); }
       else fail(e);
     });
   }
@@ -395,8 +525,8 @@
     editing = x ? { id: x.id } : { staffId: staffId };
     $('smTitle').textContent = x ? x.name + ' · ' + x.day : 'Add shift for ' + staffName;
     $('smInfo').innerHTML = x ? [
-      'Clock-in location: <b>' + esc(x.inLocation) + '</b>' + (x.inDistance !== '' ? ' (' + x.inDistance + ' m away)' : ''),
-      x.outLocation ? 'Clock-out location: <b>' + esc(x.outLocation) + '</b>' + (x.outDistance !== '' ? ' (' + x.outDistance + ' m away)' : '') : '',
+      'Clock-in location: <b>' + esc(x.inLocation) + '</b>' + (x.inDistance !== '' ? ' (' + dist(x.inDistance) + ' away)' : ''),
+      x.outLocation ? 'Clock-out location: <b>' + esc(x.outLocation) + '</b>' + (x.outDistance !== '' ? ' (' + dist(x.outDistance) + ' away)' : '') : '',
       x.staffNote ? 'Staff note: ' + esc(x.staffNote) : '',
       'Status: ' + tagFor(x) + ' · Rate ' + money(x.rate) + '/h',
     ].filter(Boolean).join('<br>') : 'This shift will be marked as approved.';
@@ -490,6 +620,9 @@
   };
 
   // ---------------- Start ----------------
+  const cached = store.get(STATE_KEY);
+  if (cached) setState(cached); // show last known screen instantly, then refresh
+  warmGps();
   loadClock().then(() => {
     if (IS_MGR && state && !state.locationReady) show('Set the restaurant location in Settings (stand inside the restaurant).', 'info');
     if (IS_MGR && B.page && B.page !== 'clock') openTab(B.page);

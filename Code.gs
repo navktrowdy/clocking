@@ -52,6 +52,7 @@ const STATUS = { OPEN: 'Open', BREAK: 'On break', DONE: 'Complete', MISSING: 'Mi
 const APPROVAL = { AUTO: 'Auto-approved', NEEDS: 'Needs approval', OK: 'Approved', REJECTED: 'Rejected' };
 const LOC = { ON: 'On site', OFF: 'Off site', NONE: 'No location', UNSET: 'Restaurant location not set', MANUAL: 'Manual entry' };
 const MAX_SHIFT_HOURS = 16;
+const RECENT_ROWS = 400; // staff screens only look at the newest rows of the Shifts tab
 
 /** Where the app screens live (GitHub Pages). Leave '' to link to this script instead. */
 const APP_URL = 'https://navktrowdy.github.io/clocking/';
@@ -165,12 +166,14 @@ function setup() {
   const owner = Session.getEffectiveUser().getEmail();
   if (!readStaff_().some(function (s) { return s.email === owner.toLowerCase(); })) {
     appendRow_(SHEET.STAFF, [newId_('S'), 'Owner', owner, 0, 'Manager', 'Yes', newToken_(), new Date()]);
+    clearCache_();
   }
   const blank = ss.getSheetByName('Sheet1');
   if (blank && blank.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(blank);
 
   try { geocodeAddress_(); } catch (err) { console.warn('Geocoding failed: ' + err); }
 
+  clearCache_();
   installTriggers_();
   PropertiesService.getScriptProperties().setProperty('SETUP_DONE', 'yes');
 
@@ -217,8 +220,10 @@ function requestLink(email) {
 
 function getState(token) {
   const user = auth_(token);
-  const s = settings_();
-  const shifts = readShifts_();
+  return buildState_(user, settings_(), readShifts_(RECENT_ROWS));
+}
+
+function buildState_(user, s, shifts) {
   const open = openShiftFor_(shifts, user.id);
   const week = weekStartOf_(ymd_(new Date()));
   const mine = shifts.filter(function (x) { return x.staffId === user.id && x.weekStart === week; });
@@ -236,6 +241,7 @@ function getState(token) {
       clockInDay: niceDate_(open.date),
       breakMin: num_(open.breakMin),
       onBreakSince: hm_(open.onBreakSince),
+      onBreakSinceMs: open.onBreakSince instanceof Date ? open.onBreakSince.getTime() : null,
       inLocation: open.inLocation,
     } : null,
     week: {
@@ -252,13 +258,16 @@ function punch(token, action, loc, note) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    markMissing_();
     const now = new Date();
     const s = settings_();
     const where = evalLocation_(loc, s);
     note = String(note || '').slice(0, 300);
-    const shifts = readShifts_();
+    const shifts = readShifts_(RECENT_ROWS);
     let open = openShiftFor_(shifts, user.id);
+    if (open && action === 'IN') {
+      markMissing_([open]); // forgot to clock out last time?
+      if (open.status === STATUS.MISSING) open = null;
+    }
     let msg = '';
 
     if (action === 'IN') {
@@ -271,8 +280,9 @@ function punch(token, action, loc, note) {
         outLocation: '', outDistance: '', status: STATUS.OPEN, approval: '', reason: '',
         staffNote: note, managerNote: '', weekApproved: '', updated: now,
       };
-      if (where.status !== LOC.ON) { open.approval = APPROVAL.NEEDS; open.reason = 'Clock-in: ' + where.status; }
+      if (where.status !== LOC.ON) { open.approval = APPROVAL.NEEDS; open.reason = 'Clock-in: ' + locText_(where.status, where.distance); }
       appendRow_(SHEET.SHIFTS, shiftToRow_(open));
+      shifts.push(open);
       msg = 'Clocked in at ' + hm_(now) + '.';
     } else {
       if (!open) throw new Error('You are not clocked in.');
@@ -292,8 +302,8 @@ function punch(token, action, loc, note) {
         open.outDistance = where.distance;
         open.status = STATUS.DONE;
         const reasons = [];
-        if (open.inLocation !== LOC.ON) reasons.push('Clock-in: ' + open.inLocation);
-        if (where.status !== LOC.ON) reasons.push('Clock-out: ' + where.status);
+        if (open.inLocation !== LOC.ON) reasons.push('Clock-in: ' + locText_(open.inLocation, open.inDistance));
+        if (where.status !== LOC.ON) reasons.push('Clock-out: ' + locText_(where.status, where.distance));
         open.approval = reasons.length ? APPROVAL.NEEDS : APPROVAL.AUTO;
         open.reason = reasons.join('; ');
         recompute_(open);
@@ -312,9 +322,11 @@ function punch(token, action, loc, note) {
       note || (loc && loc.error ? 'GPS error: ' + String(loc.error).slice(0, 100) : ''), open.id]);
 
     if (where.status !== LOC.ON && action !== 'BREAK_START' && action !== 'BREAK_END') {
-      msg += ' Your location was "' + where.status + '", so this shift will be checked by the manager.';
+      msg += where.status === LOC.OFF
+        ? ' You are ' + fmtDist_(where.distance) + ' from the restaurant, so the manager will check this shift.'
+        : ' Your location was "' + where.status + '", so the manager will check this shift.';
     }
-    return { message: msg, state: getState(token) };
+    return { message: msg, state: buildState_(user, s, shifts) };
   } finally {
     lock.releaseLock();
   }
@@ -326,7 +338,6 @@ function punch(token, action, loc, note) {
 
 function mgrGetWeek(token, weekStart) {
   auth_(token, true);
-  markMissing_();
   const s = settings_();
   const thisWeek = weekStartOf_(ymd_(new Date()));
   if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart || '')) weekStart = addDays_(thisWeek, -7);
@@ -334,6 +345,7 @@ function mgrGetWeek(token, weekStart) {
 
   const staff = readStaff_();
   const shifts = readShifts_();
+  markMissing_(shifts);
   const inWeek = shifts.filter(function (x) { return x.weekStart === weekStart; });
   const byStaff = {};
   staff.forEach(function (p) { byStaff[p.id] = { id: p.id, name: p.name, active: p.active, shifts: [], hours: 0, pay: 0 }; });
@@ -449,9 +461,9 @@ function mgrApproveWeek(token, weekStart) {
   lock.waitLock(30000);
   let result;
   try {
-    markMissing_();
     weekStart = weekStartOf_(weekStart);
     const shifts = readShifts_();
+    markMissing_(shifts);
     const inWeek = shifts.filter(function (x) { return x.weekStart === weekStart; });
     const blocking = inWeek.filter(isBlocking_);
     if (blocking.length) throw new Error(blocking.length + ' shift(s) still need approval or a clock-out time.');
@@ -527,7 +539,7 @@ function mgrSaveStaff(token, data) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const staff = readStaff_();
+    const staff = readStaff_(true);
     if (staff.some(function (p) { return p.email === email && p.id !== data.id; })) throw new Error('That email is already used by another staff member.');
     let p;
     if (data.id) {
@@ -535,10 +547,12 @@ function mgrSaveStaff(token, data) {
       if (!p) throw new Error('Staff member not found.');
       if (p.email === mgr.email && (role !== 'Manager' || active !== 'Yes')) throw new Error('You cannot remove your own manager access.');
       sheet_(SHEET.STAFF).getRange(p.row, 2, 1, 5).setValues([[name, email, rate, role, active]]);
+      clearCache_();
       return { staff: mgrListStaff(token), message: 'Saved ' + name + '.' };
     }
     p = { id: newId_('S'), name: name, email: email, rate: rate, role: role, active: true, token: newToken_() };
     appendRow_(SHEET.STAFF, [p.id, name, email, rate, role, active, p.token, new Date()]);
+    clearCache_();
     sendSignInLink_(p);
     return { staff: mgrListStaff(token), message: 'Added ' + name + ' and emailed their sign-in link to ' + email + '.' };
   } finally {
@@ -549,11 +563,12 @@ function mgrSaveStaff(token, data) {
 /** Email a staff member their sign-in link. reset=true creates a new link (old one stops working). */
 function mgrSendLink(token, staffId, reset) {
   auth_(token, true);
-  const p = readStaff_().filter(function (x) { return x.id === staffId; })[0];
+  const p = readStaff_(true).filter(function (x) { return x.id === staffId; })[0];
   if (!p) throw new Error('Staff member not found.');
   if (reset) {
     p.token = newToken_();
     sheet_(SHEET.STAFF).getRange(p.row, ST['Sign-in token'] + 1).setValue(p.token);
+    clearCache_();
   }
   sendSignInLink_(p);
   return (reset ? 'New link created and emailed to ' : 'Sign-in link emailed to ') + p.email + '.';
@@ -593,6 +608,7 @@ function mgrSaveSettings(token, data) {
 }
 
 function saveSettings_(upd) {
+  clearCache_();
   const sh = sheet_(SHEET.SETTINGS);
   const rows = rows_(SHEET.SETTINGS);
   Object.keys(upd).forEach(function (k) {
@@ -600,6 +616,7 @@ function saveSettings_(upd) {
     if (i >= 0) sh.getRange(i + 2, 2).setValue(upd[k]);
     else appendRow_(SHEET.SETTINGS, [k, upd[k], '']);
   });
+  clearCache_();
 }
 
 // ---------------------------------------------------------------------------
@@ -642,13 +659,14 @@ function weeklyReminder() {
   });
 }
 
-function markMissing_() {
+/** Flags open shifts that were never clocked out. Pass shifts to reuse an existing read. */
+function markMissing_(shifts) {
   const s = settings_();
   const cutoff = parseInt(s[SETTING.MISSING_HOUR], 10);
   const now = new Date();
   const today = ymd_(now);
   const hour = parseInt(fmt_(now, 'H'), 10);
-  readShifts_().forEach(function (x) {
+  (shifts || readShifts_()).forEach(function (x) {
     if (x.status !== STATUS.OPEN && x.status !== STATUS.BREAK) return;
     const ageH = x.clockIn instanceof Date ? (now - x.clockIn) / 3600000 : 99;
     const pastCutoff = x.date < today && hour >= (isNaN(cutoff) ? 4 : cutoff);
@@ -762,14 +780,37 @@ function managerEmailHtml_(summary, weekStart, fn, cur, biz, url) {
 // Data access
 // ---------------------------------------------------------------------------
 
+// Per-request memo (cleared automatically: each request is a fresh execution)
+const MEMO_ = {};
+const CACHE_TTL_ = 600; // seconds that Staff / Settings stay in CacheService
+
 function ss_() {
-  const active = SpreadsheetApp.getActiveSpreadsheet();
-  if (active) return active;
-  const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
-  if (!id) throw new Error('This script must be created from the Google Sheet (Extensions → Apps Script).');
-  return SpreadsheetApp.openById(id);
+  if (MEMO_.ss) return MEMO_.ss;
+  let ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+    if (!id) throw new Error('This script must be created from the Google Sheet (Extensions → Apps Script).');
+    ss = SpreadsheetApp.openById(id);
+  }
+  return (MEMO_.ss = ss);
 }
-function sheet_(name) { return ss_().getSheetByName(name); }
+function sheet_(name) {
+  MEMO_.sheets = MEMO_.sheets || {};
+  return MEMO_.sheets[name] || (MEMO_.sheets[name] = ss_().getSheetByName(name));
+}
+function cacheGet_(key) {
+  try { const v = CacheService.getScriptCache().get(key); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+}
+function cachePut_(key, val) {
+  try { CacheService.getScriptCache().put(key, JSON.stringify(val), CACHE_TTL_); } catch (e) { /* too big etc. */ }
+}
+/** Call after anything changes the Staff or Settings tab. */
+function clearCache_() {
+  delete MEMO_.staff; delete MEMO_.settings;
+  try { CacheService.getScriptCache().removeAll(['staff', 'settings']); } catch (e) { /* ignore */ }
+}
+/** Run from the Apps Script editor after editing the Staff or Settings tab by hand (otherwise it updates within 10 minutes). */
+function refreshCache() { clearCache_(); }
 
 function rows_(name) {
   const sh = sheet_(name);
@@ -784,13 +825,23 @@ function appendRow_(name, row) {
 }
 
 function settings_() {
-  const o = {};
-  rows_(SHEET.SETTINGS).forEach(function (r) { if (r[0]) o[String(r[0])] = r[1] instanceof Date ? ymd_(r[1]) : String(r[1]); });
-  return o;
+  if (MEMO_.settings) return MEMO_.settings;
+  let o = cacheGet_('settings');
+  if (!o) {
+    o = {};
+    rows_(SHEET.SETTINGS).forEach(function (r) { if (r[0]) o[String(r[0])] = r[1] instanceof Date ? ymd_(r[1]) : String(r[1]); });
+    cachePut_('settings', o);
+  }
+  return (MEMO_.settings = o);
 }
 
 /** Reads staff and fills in any missing ID / token / defaults (so the manager can add staff straight into the sheet). */
-function readStaff_() {
+function readStaff_(fresh) {
+  if (!fresh) {
+    if (MEMO_.staff) return MEMO_.staff;
+    const cached = cacheGet_('staff');
+    if (cached) return (MEMO_.staff = cached);
+  }
   const sh = sheet_(SHEET.STAFF);
   const rows = rows_(SHEET.STAFF);
   const out = [];
@@ -814,7 +865,8 @@ function readStaff_() {
       token: String(r[ST['Sign-in token']]),
     });
   });
-  return out;
+  cachePut_('staff', out);
+  return (MEMO_.staff = out);
 }
 
 function findStaffByToken_(token) {
@@ -832,10 +884,16 @@ function managers_(staff) {
   return staff.filter(function (s) { return s.role === 'Manager' && s.active && s.email; });
 }
 
-function readShifts_() {
-  return rows_(SHEET.SHIFTS).map(function (r, i) {
+/** recent: only read the last N rows (enough for staff screens; much faster as the sheet grows). */
+function readShifts_(recent) {
+  const sh = sheet_(SHEET.SHIFTS);
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  const first = recent ? Math.max(2, last - recent + 1) : 2;
+  const values = sh.getRange(first, 1, last - first + 1, HEADERS[SHEET.SHIFTS].length).getValues();
+  return values.map(function (r, i) {
     return {
-      row: i + 2,
+      row: first + i,
       id: String(r[SH['Shift ID']]),
       staffId: String(r[SH['Staff ID']]),
       name: String(r[SH['Name']]),
@@ -968,6 +1026,16 @@ function evalLocation_(loc, s) {
   const d = Math.round(distanceM_(lat, lng, Number(loc.lat), Number(loc.lng)));
   const slack = Math.min(Math.max(Number(loc.acc) || 0, 0), 50); // allow for GPS accuracy, up to 50 m
   return { status: d <= radius + slack ? LOC.ON : LOC.OFF, distance: d };
+}
+
+function fmtDist_(m) {
+  m = Number(m);
+  if (!isFinite(m) || m < 0) return '';
+  return m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km';
+}
+/** e.g. "Off site (2.4 km away)" */
+function locText_(status, distance) {
+  return status === LOC.OFF && distance !== '' && distance != null ? status + ' (' + fmtDist_(distance) + ' away)' : status;
 }
 
 function distanceM_(lat1, lng1, lat2, lng2) {
