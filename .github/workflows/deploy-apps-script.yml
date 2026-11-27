@@ -1,0 +1,64 @@
+# Deploys Code.gs + appsscript.json to the Google Apps Script backend
+# whenever they change on main (or when run by hand from the Actions tab).
+#
+# One-time setup (see README → "Automatic backend deploys"):
+#   Repository secrets:
+#     CLASPRC_JSON  contents of ~/.clasprc.json after `npx @google/clasp@2.4.2 login`
+#     SCRIPT_ID     Apps Script → Project Settings → Script ID
+name: Deploy Apps Script backend
+
+on:
+  push:
+    branches: [main]
+    paths: [Code.gs, appsscript.json]
+  workflow_dispatch:
+
+concurrency:
+  group: apps-script-deploy
+  cancel-in-progress: false
+
+env:
+  # The existing web app deployment (the id inside the /exec URL). Updating it keeps the same URL.
+  DEPLOYMENT_ID: AKfycbyLZeDvu8ZiJQPGc44BGWW8P-LaGd0vklNLuOrV7VW-V9jDPISfx2yYxb4ivWqXBQLt
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check secrets are set
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+        run: |
+          if [ -z "$CLASPRC_JSON" ] || [ -z "$SCRIPT_ID" ]; then
+            echo "::error::Add the CLASPRC_JSON and SCRIPT_ID repository secrets (see README)."
+            exit 1
+          fi
+
+      - name: Prepare clasp
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+        run: |
+          printf '%s' "$CLASPRC_JSON" > ~/.clasprc.json
+          mkdir -p build
+          cp Code.gs build/Code.js
+          cp appsscript.json build/appsscript.json
+          printf '{"scriptId":"%s","rootDir":"build"}' "$SCRIPT_ID" > .clasp.json
+          npm install --no-save --silent @google/clasp@2.4.2
+
+      - name: Push code
+        run: npx clasp push --force
+
+      - name: Deploy new version to the existing web app URL
+        run: npx clasp deploy --deploymentId "$DEPLOYMENT_ID" --description "GitHub ${GITHUB_SHA::7}"
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f ~/.clasprc.json

@@ -106,3 +106,27 @@ The first run finds **19 Aurelia St, Toongabbie NSW 2146 (Portico Plaza)** on Go
 ## Notes
 - Pay is **gross** (hours × hourly rate). It doesn't include tax, super, penalty or overtime rates.
 - Break time between *Start break* and *End break* is unpaid.
+
+## Automatic backend deploys (one-time setup)
+
+After this setup, every change to `Code.gs` on `main` is deployed to Apps Script by GitHub Actions ([workflow](.github/workflows/deploy-apps-script.yml)), with the same web app URL. You don't need to paste code again.
+
+**On a computer (once):**
+1. Install Node.js (LTS) from https://nodejs.org.
+2. Turn on the Apps Script API at https://script.google.com/home/usersettings (signed in as the Sheet owner).
+3. Open Terminal (Mac) or Command Prompt (Windows) and run:
+   ```
+   npx @google/clasp@2.4.2 login
+   ```
+   A browser opens. Sign in as the Sheet owner and click **Allow**. The terminal says *Authorization successful*.
+4. Open the credentials file it created and copy **all** of its text:
+   - Mac: in Terminal, run `cat ~/.clasprc.json`
+   - Windows: in Command Prompt, run `type %USERPROFILE%\.clasprc.json`
+
+**On GitHub (phone is fine):**
+5. Go to **Settings → Secrets and variables → Actions → New repository secret**:
+   - Name `CLASPRC_JSON`, value: the text from step 4.
+   - Name `SCRIPT_ID`, value: Apps Script editor → **⚙ Project Settings → IDs → Script ID**.
+6. Test it: go to **Actions → Deploy Apps Script backend → Run workflow**. A green tick means it's deployed.
+
+Treat `CLASPRC_JSON` like a password: it can change your Apps Script projects. To revoke it, remove "clasp" at https://myaccount.google.com/permissions.
