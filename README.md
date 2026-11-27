@@ -8,12 +8,13 @@ Clock in / clock out app for MaaMadurai staff.
 ## What it does
 
 **Staff (on their phone)**
-- **Clock in**, **Start break**, **End break**, **Clock out**, with an optional note.
+- **Clock in**, **Start break** (pick 15/30/45/60 min, with a countdown and alarm), **End break**, **Clock out**, with an optional note.
+- Every break's out and back times are recorded, and location is checked at all four taps. A break started or ended away from the restaurant sends the shift to the manager for approval, with the distance shown. Going over the chosen break length is flagged **Long break +N min**.
 - GPS is checked at clock in and clock out. Within 150 m of the restaurant the shift is auto-approved. Further away, or with location off, the shift is still saved but goes to the manager to approve.
 - Staff can see this week's shifts and hours. **Pay amounts and hourly rates are never shown to staff**: only managers see them, in the app and in emails.
 
 **Manager**
-- **Timesheet** tab: weekly view per staff member. Flagged shifts are highlighted. Tap a shift to fix times, approve or reject it, or add a forgotten shift. Overnight shifts work: if clock-out is earlier than clock-in, it counts as the next day.
+- **Timesheet** tab: opens on the current week, with a view per staff member that includes each break's times. Flagged shifts are highlighted. Tap a shift to fix times, approve or reject it, or add a forgotten shift. Overnight shifts work: if clock-out is earlier than clock-in, it counts as the next day.
 - **Approve week**: saves totals to the *Timesheets* tab and emails each staff member their hours (no pay amounts). The manager gets a summary of hours and pay for all staff. In the 2nd week of a pay fortnight, the emails also show fortnight totals for payroll.
 - **Staff** tab: add staff with name, email and hourly rate. Their sign-in link is emailed automatically. You can resend or reset links and mark people inactive.
 - **Settings** tab: set the restaurant location (stand inside and tap *Use my current location*), the radius, and the pay fortnight start.

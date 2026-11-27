@@ -67,6 +67,9 @@
   .rentry { display:flex; justify-content:space-between; padding:9px 0; border-bottom:1px solid var(--line); cursor:pointer; }
   .rentry:last-child { border-bottom:0; }
   .rtoday { border-left:4px solid var(--green); }
+  td .tag { white-space:normal; text-align:center; }
+  .brk { font-size:12px; color:var(--grey); }
+  .brk .off { color:var(--amber); font-weight:600; }
   .refresh { text-align:center; font-size:12px; color:var(--grey); min-height:16px; }
   h2 { font-size:18px; margin:0 0 8px; } h3 { font-size:16px; margin:0 0 6px; }
   a { color:var(--red); }
@@ -287,6 +290,14 @@
   }
   const fail = (e) => show((e && e.message) || String(e), 'err');
 
+  function breaksHtml(x, detail) {
+    return (x.breaks || []).map((b) => {
+      const off = (l) => l && l !== 'On site' && l !== 'Manual entry';
+      const where = (l, d) => (off(l) ? ' <span class="off">' + esc(l) + (d !== '' ? ' ' + dist(d) : '') + '</span>' : '');
+      return '<div class="brk">☕ ' + esc(b.start) + '–' + esc(b.end || '…') + (b.mins != null ? ' (' + b.mins + 'm' + (b.plan ? ' of ' + b.plan : '') + ')' : '') +
+        (detail ? where(b.outLoc, b.outDist) + (b.end ? where(b.backLoc, b.backDist) : '') : (off(b.outLoc) || off(b.backLoc) ? ' <span class="off">⚠︎</span>' : '')) + '</div>';
+    }).join('');
+  }
   function tagFor(x) {
     if (x.approval === 'Rejected') return '<span class="tag bad">Rejected</span>';
     if (x.status === 'Missing clock-out') return '<span class="tag bad">Missing clock-out</span>';
@@ -383,7 +394,7 @@
     if (!w.shifts.length) { $('myWeek').innerHTML = '<span class="muted">' + esc(w.label) + ': no shifts yet.</span>'; return; }
     let h = '<div class="muted">' + esc(w.label) + '</div><table><tr><th>Day</th><th>Time</th><th>Break</th><th>Hours</th><th></th></tr>';
     w.shifts.forEach((x) => {
-      h += '<tr><td>' + esc(x.day) + '</td><td>' + esc(x.clockIn) + '–' + esc(x.clockOut || '…') + (x.nextDay ? ' (+1)' : '') + '</td><td>' + x.breakMin + 'm</td><td>' + (x.hours === '' ? '' : x.hours) + '</td><td>' + tagFor(x) + '</td></tr>';
+      h += '<tr><td>' + esc(x.day) + '</td><td>' + esc(x.clockIn) + '–' + esc(x.clockOut || '…') + (x.nextDay ? ' (+1)' : '') + breaksHtml(x, false) + '</td><td>' + x.breakMin + 'm</td><td>' + (x.hours === '' ? '' : x.hours) + '</td><td>' + tagFor(x) + '</td></tr>';
     });
     h += '<tr><td><b>Total</b></td><td></td><td></td><td><b>' + w.hours + ' h</b></td><td></td></tr></table>';
     $('myWeek').innerHTML = h;
@@ -484,14 +495,15 @@
   }
 
   function doPunch(action) {
-    const needsLoc = action === 'IN' || action === 'OUT';
+    const needsLoc = true; // location is checked for clock in/out and break out/back
     if (action === 'BREAK_START') { unlockAudio(); holdWake(); }
     if (action === 'BREAK_END' || action === 'OUT') { alarmedAt = 0; releaseWake(); }
-    const label = { IN: 'Clocking in…', OUT: 'Clocking out…', BREAK_START: 'Starting break…', BREAK_END: 'Ending break…' }[action];
+    const label = { IN: 'Clocking in…', OUT: 'Clocking out…', BREAK_START: 'Starting break…', BREAK_END: 'Back from break…' }[action];
     $('loading').textContent = label;
     $('loading').classList.add('on');
     (needsLoc ? getLocation() : Promise.resolve(null)).then((loc) => {
-      return call('punch', TOKEN, action, loc ? { lat: loc.lat, lng: loc.lng, acc: loc.acc, error: loc.error } : null, $('note').value);
+      return call('punch', TOKEN, action, loc ? { lat: loc.lat, lng: loc.lng, acc: loc.acc, error: loc.error } : null, $('note').value,
+        action === 'BREAK_START' ? { breakMins: breakMins } : {});
     }).then((r) => {
       $('loading').textContent = 'Please wait…';
       if (action === 'BREAK_START' && r.state.open) store.set(PLAN_KEY, { since: r.state.open.onBreakSinceMs, mins: breakMins });
@@ -534,7 +546,7 @@
         h += '<table><tr><th>Day</th><th>Time</th><th>Brk</th><th>Hrs</th><th></th></tr>';
         p.shifts.forEach((x) => {
           h += '<tr class="shift' + (x.blocking ? ' block' : '') + '" data-id="' + esc(x.id) + '"><td>' + esc(x.day) + '</td><td>' + esc(x.clockIn) + '–' + esc(x.clockOut || '?') + (x.nextDay ? ' (+1)' : '') +
-            (x.rostered ? '<div class="muted">Rostered ' + esc(x.rostered) + '</div>' : '') +
+            (x.rostered ? '<div class="muted">Rostered ' + esc(x.rostered) + '</div>' : '') + breaksHtml(x, true) +
             ((x.flags || []).length ? '<div>' + x.flags.map((f) => '<span class="tag warn" style="margin:2px 2px 0 0">' + esc(f) + '</span>').join('') + '</div>' : '') +
             (x.reason ? '<div class="muted">' + esc(x.reason) + '</div>' : '') + (x.staffNote ? '<div class="muted">💬 ' + esc(x.staffNote) + '</div>' : '') +
             '</td><td>' + x.breakMin + '</td><td>' + (x.hours === '' ? '' : x.hours) + '</td><td>' + tagFor(x) + '</td></tr>';
@@ -584,6 +596,7 @@
     $('smInfo').innerHTML = x ? [
       'Clock-in location: <b>' + esc(x.inLocation) + '</b>' + (x.inDistance !== '' ? ' (' + dist(x.inDistance) + ' away)' : ''),
       x.outLocation ? 'Clock-out location: <b>' + esc(x.outLocation) + '</b>' + (x.outDistance !== '' ? ' (' + dist(x.outDistance) + ' away)' : '') : '',
+      (x.breaks || []).length ? 'Breaks:' + breaksHtml(x, true) : '',
       x.staffNote ? 'Staff note: ' + esc(x.staffNote) : '',
       'Status: ' + tagFor(x) + ' · Rate ' + money(x.rate) + '/h',
     ].filter(Boolean).join('<br>') : 'This shift will be marked as approved.';

@@ -30,7 +30,7 @@ const HEADERS = {
   'Shifts': ['Shift ID', 'Staff ID', 'Name', 'Email', 'Date', 'Week start', 'Clock in', 'Clock out',
     'Break minutes', 'On break since', 'Worked hours', 'Hourly rate', 'Pay', 'In location',
     'In distance (m)', 'Out location', 'Out distance (m)', 'Status', 'Approval', 'Approval reason',
-    'Staff note', 'Manager note', 'Week approved', 'Updated'],
+    'Staff note', 'Manager note', 'Week approved', 'Updated', 'Breaks'],
   'Events': ['Time', 'Staff ID', 'Name', 'Action', 'Latitude', 'Longitude', 'Accuracy (m)',
     'Distance (m)', 'Location', 'Note', 'Shift ID'],
   'Timesheets': ['Week start', 'Staff ID', 'Name', 'Email', 'Shifts', 'Hours', 'Pay',
@@ -71,7 +71,7 @@ function idx_(name) {
 const ST = idx_('Staff');
 const SH = idx_('Shifts');
 const RO = idx_('Roster');
-const SCHEMA_VERSION = '2'; // bump when sheets / settings / triggers change
+const SCHEMA_VERSION = '3'; // bump when sheets / settings / triggers change
 
 // ---------------------------------------------------------------------------
 // Web app entry point
@@ -167,6 +167,12 @@ function ensureSheets_() {
     if (sh.getLastRow() === 0) {
       sh.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]).setFontWeight('bold');
       sh.setFrozenRows(1);
+    } else {
+      // add header cells for columns introduced by newer versions
+      const head = sh.getRange(1, 1, 1, HEADERS[name].length).getValues()[0];
+      if (head.some(function (h, i) { return String(h) !== HEADERS[name][i]; })) {
+        sh.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]).setFontWeight('bold');
+      }
     }
   });
   // Text columns (stop Sheets turning dates / times / tokens into other types)
@@ -297,8 +303,12 @@ function buildState_(user, s, shifts) {
   };
 }
 
-/** action: IN | OUT | BREAK_START | BREAK_END; loc: {lat,lng,acc} or {error} or null */
-function punch(token, action, loc, note) {
+/**
+ * action: IN | OUT | BREAK_START | BREAK_END; loc: {lat,lng,acc} or {error} or null
+ * opts: {breakMins} planned break length (BREAK_START)
+ */
+function punch(token, action, loc, note, opts) {
+  opts = opts || {};
   const user = auth_(token);
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -323,7 +333,7 @@ function punch(token, action, loc, note) {
         weekStart: weekStartOf_(date), clockIn: now, clockOut: '', breakMin: 0, onBreakSince: '',
         hours: '', rate: num_(user.rate), pay: '', inLocation: where.status, inDistance: where.distance,
         outLocation: '', outDistance: '', status: STATUS.OPEN, approval: '', reason: '',
-        staffNote: note, managerNote: '', weekApproved: '', updated: now,
+        staffNote: note, managerNote: '', weekApproved: '', updated: now, breaks: [],
       };
       if (where.status !== LOC.ON) { open.approval = APPROVAL.NEEDS; open.reason = 'Clock-in: ' + locText_(where.status, where.distance); }
       appendRow_(SHEET.SHIFTS, shiftToRow_(open));
@@ -335,26 +345,31 @@ function punch(token, action, loc, note) {
         if (open.status === STATUS.BREAK) throw new Error('You are already on a break.');
         open.onBreakSince = now;
         open.status = STATUS.BREAK;
+        const plan = Math.round(Number(opts.breakMins) || 0);
+        open.breaks = (open.breaks || []).concat([{ start: now.getTime(), end: '', outLoc: where.status, outDist: where.distance,
+          backLoc: '', backDist: '', plan: plan > 0 && plan <= 240 ? plan : 0 }]);
         msg = 'Break started at ' + hm_(now) + '.';
       } else if (action === 'BREAK_END') {
         if (open.status !== STATUS.BREAK) throw new Error('You are not on a break.');
-        endBreak_(open, now);
-        msg = 'Break ended. Total break today: ' + open.breakMin + ' min.';
+        endBreak_(open, now, where);
+        msg = 'Back from break at ' + hm_(now) + '. Total break today: ' + open.breakMin + ' min.';
       } else if (action === 'OUT') {
-        if (open.status === STATUS.BREAK) endBreak_(open, now);
+        if (open.status === STATUS.BREAK) endBreak_(open, now, where);
         open.clockOut = now;
         open.outLocation = where.status;
         open.outDistance = where.distance;
         open.status = STATUS.DONE;
-        const reasons = [];
-        if (open.inLocation !== LOC.ON) reasons.push('Clock-in: ' + locText_(open.inLocation, open.inDistance));
-        if (where.status !== LOC.ON) reasons.push('Clock-out: ' + locText_(where.status, where.distance));
+        const reasons = locationReasons_(open);
         open.approval = reasons.length ? APPROVAL.NEEDS : APPROVAL.AUTO;
         open.reason = reasons.join('; ');
         recompute_(open);
         msg = 'Clocked out at ' + hm_(now) + '. ' + open.hours + ' hours worked.';
       } else {
         throw new Error('Unknown action');
+      }
+      if (action === 'BREAK_START' || action === 'BREAK_END') {
+        const reasons = locationReasons_(open);
+        if (reasons.length) { open.approval = APPROVAL.NEEDS; open.reason = reasons.join('; '); }
       }
       if (note) open.staffNote = open.staffNote ? open.staffNote + ' | ' + note : note;
       open.updated = now;
@@ -366,7 +381,7 @@ function punch(token, action, loc, note) {
       loc && isFinite(loc.acc) ? Math.round(loc.acc) : '', where.distance, where.status,
       note || (loc && loc.error ? 'GPS error: ' + String(loc.error).slice(0, 100) : ''), open.id]);
 
-    if (where.status !== LOC.ON && action !== 'BREAK_START' && action !== 'BREAK_END') {
+    if (where.status !== LOC.ON) {
       msg += where.status === LOC.OFF
         ? ' You are ' + fmtDist_(where.distance) + ' from the restaurant, so the manager will check this shift.'
         : ' Your location was "' + where.status + '", so the manager will check this shift.';
@@ -385,7 +400,7 @@ function mgrGetWeek(token, weekStart) {
   auth_(token, true);
   const s = settings_();
   const thisWeek = weekStartOf_(ymd_(new Date()));
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart || '')) weekStart = addDays_(thisWeek, -7);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart || '')) weekStart = thisWeek;
   weekStart = weekStartOf_(weekStart);
 
   const staff = readStaff_();
@@ -399,7 +414,8 @@ function mgrGetWeek(token, weekStart) {
     if (!byStaff[x.staffId]) byStaff[x.staffId] = { id: x.staffId, name: x.name, active: false, shifts: [], hours: 0, pay: 0 };
     const b = byStaff[x.staffId];
     const v = shiftView_(x);
-    v.flags = rosterCheck.flags[x.id] || [];
+    v.flags = x.approval === APPROVAL.REJECTED ? [] :
+      (rosterCheck.flags[x.id] || []).concat(breakFlags_(x, Math.max(0, parseInt(s[SETTING.GRACE], 10) || 5)));
     v.rostered = rosterCheck.rostered[x.id] || '';
     b.shifts.push(v);
     if (x.approval !== APPROVAL.REJECTED) { b.hours += num_(x.hours); b.pay += num_(x.pay); }
@@ -453,6 +469,8 @@ function mgrUpdateShift(token, shiftId, data) {
     applyTimes_(sh, data);
     sh.managerNote = String(data.managerNote || '').slice(0, 300);
     if (sh.clockOut instanceof Date && (sh.status === STATUS.MISSING || sh.status === STATUS.OPEN || sh.status === STATUS.BREAK)) {
+      const b = lastOpenBreak_(sh);
+      if (b) { b.end = Math.max(b.start, sh.clockOut.getTime()); b.backLoc = LOC.MANUAL; b.backDist = ''; }
       sh.status = STATUS.DONE;
       sh.onBreakSince = '';
     }
@@ -463,6 +481,8 @@ function mgrUpdateShift(token, shiftId, data) {
       sh.approval = APPROVAL.REJECTED;
       sh.status = STATUS.DONE; // closes open / missing shifts so they no longer block
       sh.onBreakSince = '';
+      const ob = lastOpenBreak_(sh);
+      if (ob) { ob.end = ob.start; ob.backLoc = LOC.MANUAL; }
     }
     recompute_(sh);
     sh.updated = new Date();
@@ -1095,7 +1115,7 @@ function staffEmailHtml_(p, weekStart, fn, cur, biz) {
   const th = 'style="text-align:left;padding:6px 10px;border-bottom:2px solid #ddd"';
   let rows = '';
   p.shifts.forEach(function (x) {
-    rows += '<tr><td ' + td + '>' + niceDate_(x.date) + '</td><td ' + td + '>' + hm_(x.clockIn) + '–' + hm_(x.clockOut) + '</td><td ' + td + '>' + num_(x.breakMin) + ' min</td><td ' + td + '>' + x.hours + '</td></tr>';
+    rows += '<tr><td ' + td + '>' + niceDate_(x.date) + '</td><td ' + td + '>' + hm_(x.clockIn) + '–' + hm_(x.clockOut) + '</td><td ' + td + '>' + num_(x.breakMin) + ' min' + breaksView_(x).filter(function (b) { return b.end; }).map(function (b) { return '<br><span style="color:#666;font-size:12px">' + b.start + '–' + b.end + '</span>'; }).join('') + '</td><td ' + td + '>' + x.hours + '</td></tr>';
   });
   return '<div style="font-family:Arial,sans-serif;font-size:15px">' +
     '<p>Hi ' + esc_(p.name) + ',</p>' +
@@ -1261,6 +1281,7 @@ function readShifts_(recent) {
       managerNote: String(r[SH['Manager note']]),
       weekApproved: String(r[SH['Week approved']]),
       updated: r[SH['Updated']],
+      breaks: parseBreaks_(r[SH['Breaks']]),
     };
   }).filter(function (x) { return x.id; });
 }
@@ -1268,7 +1289,8 @@ function readShifts_(recent) {
 function shiftToRow_(x) {
   return [x.id, x.staffId, x.name, x.email, x.date, x.weekStart, x.clockIn, x.clockOut, x.breakMin,
     x.onBreakSince, x.hours, x.rate, x.pay, x.inLocation, x.inDistance, x.outLocation, x.outDistance,
-    x.status, x.approval, x.reason, x.staffNote, x.managerNote, x.weekApproved, x.updated];
+    x.status, x.approval, x.reason, x.staffNote, x.managerNote, x.weekApproved, x.updated,
+    x.breaks && x.breaks.length ? JSON.stringify(x.breaks) : ''];
 }
 
 function writeShift_(x) {
@@ -1293,12 +1315,67 @@ function isBlocking_(x) {
 // Calculations
 // ---------------------------------------------------------------------------
 
-function endBreak_(sh, now) {
+function endBreak_(sh, now, where) {
   if (sh.onBreakSince instanceof Date) {
     sh.breakMin = num_(sh.breakMin) + Math.max(0, Math.round((now - sh.onBreakSince) / 60000));
   }
+  const b = lastOpenBreak_(sh);
+  if (b) {
+    b.end = now.getTime();
+    b.backLoc = where ? where.status : LOC.MANUAL;
+    b.backDist = where ? where.distance : '';
+  }
   sh.onBreakSince = '';
   sh.status = STATUS.OPEN;
+}
+
+/**
+ * Breaks are stored as JSON in the Breaks column:
+ * [{start: ms, end: ms|'', outLoc, outDist, backLoc, backDist, plan: minutes}]
+ */
+function parseBreaks_(v) {
+  if (!v) return [];
+  try { const a = JSON.parse(String(v)); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+}
+function lastOpenBreak_(sh) {
+  const list = sh.breaks || [];
+  const b = list[list.length - 1];
+  return b && !b.end ? b : null;
+}
+
+/** All location problems on a shift: clock-in, each break out / back, clock-out. */
+function locationReasons_(sh) {
+  const r = [];
+  if (sh.inLocation && sh.inLocation !== LOC.ON && sh.inLocation !== LOC.MANUAL) r.push('Clock-in: ' + locText_(sh.inLocation, sh.inDistance));
+  (sh.breaks || []).forEach(function (b) {
+    const at = hm_(new Date(b.start));
+    if (b.outLoc && b.outLoc !== LOC.ON && b.outLoc !== LOC.MANUAL) r.push('Break out ' + at + ': ' + locText_(b.outLoc, b.outDist));
+    if (b.end && b.backLoc && b.backLoc !== LOC.ON && b.backLoc !== LOC.MANUAL) r.push('Back from break ' + hm_(new Date(b.end)) + ': ' + locText_(b.backLoc, b.backDist));
+  });
+  if (sh.outLocation && sh.outLocation !== LOC.ON && sh.outLocation !== LOC.MANUAL) r.push('Clock-out: ' + locText_(sh.outLocation, sh.outDistance));
+  return r;
+}
+
+/** e.g. ['Long break +12 min'] when a break ran over the length the staff member chose. */
+function breakFlags_(sh, grace) {
+  const f = [];
+  (sh.breaks || []).forEach(function (b) {
+    if (!b.end || !b.plan || b.backLoc === LOC.MANUAL) return; // breaks closed by the manager are not judged
+    const over = Math.round((b.end - b.start) / 60000) - b.plan;
+    if (over > grace) f.push('Long break +' + fmtMin_(over));
+  });
+  return f;
+}
+
+function breaksView_(sh) {
+  return (sh.breaks || []).map(function (b) {
+    return {
+      start: hm_(new Date(b.start)), end: b.end ? hm_(new Date(b.end)) : '',
+      mins: b.end ? Math.round((b.end - b.start) / 60000) : null, plan: b.plan || null,
+      outLoc: b.outLoc || '', outDist: b.outDist === '' || b.outDist == null ? '' : num_(b.outDist),
+      backLoc: b.backLoc || '', backDist: b.backDist === '' || b.backDist == null ? '' : num_(b.backDist),
+    };
+  });
 }
 
 function recompute_(sh) {
@@ -1437,6 +1514,7 @@ function shiftView_(x) {
     inLocation: x.inLocation, inDistance: x.inDistance === '' ? '' : num_(x.inDistance),
     outLocation: x.outLocation, outDistance: x.outDistance === '' ? '' : num_(x.outDistance),
     staffNote: x.staffNote, managerNote: x.managerNote,
+    breaks: breaksView_(x),
     blocking: isBlocking_(x),
     sortKey: x.clockIn instanceof Date ? x.clockIn.getTime() : 0,
   };
