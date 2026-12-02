@@ -256,7 +256,22 @@
   if (tParam) { try { localStorage.setItem('clockToken', tParam); } catch (e) {} }
   let saved = '';
   try { saved = localStorage.getItem('clockToken') || ''; } catch (e) {}
-  const B = { page: q.get('page') || '', week: q.get('week') || '', app: 'MaaMadurai', bad: '' };
+  // Week in a link (e.g. the Monday "approve last week" email) is only honoured while it is still
+  // last week or this week; old saved links / home-screen icons open the current week.
+  const sydToday = new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' }); // yyyy-mm-dd
+  const mondayOf = (ymd, add) => {
+    const p = ymd.split('-').map(Number), d = new Date(Date.UTC(p[0], p[1] - 1, p[2]));
+    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7) + (add || 0));
+    return d.toISOString().slice(0, 10);
+  };
+  const linkWeek = /^\d{4}-\d{2}-\d{2}$/.test(q.get('week') || '') ? mondayOf(q.get('week')) : '';
+  const B = {
+    page: q.get('page') || '',
+    week: linkWeek && (linkWeek === mondayOf(sydToday) || linkWeek === mondayOf(sydToday, -7)) ? linkWeek : '',
+    app: 'MaaMadurai', bad: '',
+  };
+  // Keep only the sign-in token in the address bar, so a saved or reloaded page starts fresh.
+  if (tParam && (q.has('week') || q.has('page'))) { try { history.replaceState(null, '', location.pathname + '?t=' + tParam); } catch (e) {} }
   const TOKEN = tParam || saved;
   let IS_MGR = false;
   let roster = null, editingRoster = null;
