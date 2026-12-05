@@ -288,6 +288,7 @@ function buildState_(user, s, shifts) {
     open: open ? {
       status: open.status,
       clockIn: hm_(open.clockIn),
+      clockInMs: open.clockIn instanceof Date ? open.clockIn.getTime() : null,
       clockInDay: niceDate_(open.date),
       breakMin: num_(open.breakMin),
       onBreakSince: hm_(open.onBreakSince),

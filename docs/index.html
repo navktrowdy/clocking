@@ -70,6 +70,10 @@
   td .tag { white-space:normal; text-align:center; }
   .brk { font-size:12px; color:var(--grey); }
   .brk .off { color:var(--amber); font-weight:600; }
+  .btn.big { padding:20px; font-size:19px; }
+  .btn.ghost { background:#fff; color:var(--red); border:2px solid #fca5a5; font-size:15px; padding:11px; font-weight:600; }
+  .gap { height:44px; width:0; margin:4px auto; border-left:2px dashed #d1d5db; }
+  .hint { text-align:center; font-size:12px; color:var(--grey); margin-top:4px; }
   .refresh { text-align:center; font-size:12px; color:var(--grey); min-height:16px; }
   h2 { font-size:18px; margin:0 0 8px; } h3 { font-size:16px; margin:0 0 6px; }
   a { color:var(--red); }
@@ -377,6 +381,9 @@
     cur = state.currency || 'AUD';
     $('who').textContent = state.name + (state.role === 'Manager' ? ' · Manager' : '');
     const o = state.open;
+    // Clock out is deliberately small and far from the break button (staff kept hitting it by mistake)
+    const finishBtn = '<div class="gap"></div><button class="btn ghost" data-act="OUT">Finish shift (clock out)</button><div class="hint">Only when you are going home</div>';
+    const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60000)); return Math.floor(m / 60) + ' h ' + (m % 60) + ' m'; };
     let status, btns, box = '';
     if (!o) {
       status = 'You are clocked out';
@@ -386,11 +393,11 @@
       box = '<div class="ringwrap" id="ring"><svg width="220" height="220"><circle cx="110" cy="110" r="96" stroke="#f3f4f6" stroke-width="16" fill="none"/>' +
         '<circle id="ringArc" cx="110" cy="110" r="96" stroke="#b45309" stroke-width="16" fill="none" stroke-linecap="round" stroke-dasharray="603.2" stroke-dashoffset="0"/></svg>' +
         '<div class="ringtxt"><b id="ringTime">--:--</b><span id="ringSub"></span></div></div>';
-      btns = '<button class="btn amber" data-act="BREAK_END">End break</button><button class="btn" data-act="OUT">Clock out</button>';
+      btns = '<button class="btn amber big" data-act="BREAK_END">End break</button>' + finishBtn;
     } else {
-      status = '✅ Clocked in since ' + o.clockIn + (o.breakMin ? ' · break ' + o.breakMin + ' min' : '');
+      status = '✅ Working since ' + o.clockIn + (o.clockInMs ? ' · ' + dur(Date.now() - o.clockInMs) : '') + (o.breakMin ? ' · break ' + o.breakMin + ' min' : '');
       box = '<div class="chips">' + [15, 30, 45, 60].map((m) => '<button class="chip' + (m === breakMins ? ' on' : '') + '" data-min="' + m + '">' + (m === 60 ? '1 hr' : m + ' min') + '</button>').join('') + '</div>';
-      btns = '<button class="btn amber" data-act="BREAK_START">Start ' + (breakMins === 60 ? '1 hr' : breakMins + ' min') + ' break</button><button class="btn" data-act="OUT">Clock out</button>';
+      btns = '<button class="btn amber big" data-act="BREAK_START">☕ Start ' + (breakMins === 60 ? '1 hr' : breakMins + ' min') + ' break</button>' + finishBtn;
     }
     $('statusText').textContent = status;
     $('breakBox').innerHTML = box;
@@ -414,6 +421,9 @@
     h += '<tr><td><b>Total</b></td><td></td><td></td><td><b>' + w.hours + ' h</b></td><td></td></tr></table>';
     $('myWeek').innerHTML = h;
   }
+
+  // keep "Working since … · 4 h 17 m" up to date
+  setInterval(() => { if (state && state.open && state.open.status !== 'On break' && document.visibilityState === 'visible') renderClock(); }, 60000);
 
   // ---------------- Break timer ----------------
   function currentPlan() {
